@@ -12,8 +12,8 @@
   },
   "template": "spotlight",
   "share": {
-    "template": "compact",
-    "accent": "amber"
+    "template": "spotlight",
+    "accent": "blue"
   },
   "dataFile": "data/anime.jsonl",
   "indexFile": "data/anime-index.jsonl",
@@ -42,6 +42,23 @@
       ],
       "excludedTags": [],
       "aliasGroups": []
+    }
+  },
+  "watchingFile": "data/watching.jsonl",
+  "notifications": {
+    "watching": {
+      "enabled": true,
+      "channel": "smtp",
+      "frequency": "weekly",
+      "weekday": 5,
+      "hour": 20,
+      "timezone": "Asia/Shanghai",
+      "triggerMode": "completed",
+      "backlogThreshold": 4,
+      "airedThreshold": 12,
+      "includePlanToWatch": false,
+      "includeCover": true,
+      "siteUrl": ""
     }
   }
 }
