@@ -1,4 +1,15 @@
+import {
+  normalizeWatchMode,
+  sanitizeWatchedEpisode,
+} from "./watching.js";
+
 const CACHE_KEY = "bangumi-scout.recognition-drafts.v1";
+
+function sanitizeModeSource(value) {
+  return value === "auto" || value === "manual" || value === "remote"
+    ? value
+    : null;
+}
 const MAX_DRAFTS = 20;
 
 function rawGet(key, fallback) {
@@ -48,6 +59,11 @@ function loadDrafts() {
   }
 }
 
+function draftTimestamp(draft) {
+  const timestamp = Date.parse(String(draft?.updatedAt ?? ""));
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
 function sanitizeRecognitionResult(result) {
   if (!result || typeof result !== "object") {
     return null;
@@ -84,16 +100,26 @@ function sanitizeDraft(draft) {
   if (!item?.id && !selectedResult?.item?.id) {
     return null;
   }
-  const rating = Number(draft?.rating);
+  const rawRating = draft?.rating;
+  const rating =
+    rawRating === null ||
+    rawRating === undefined ||
+    String(rawRating).trim() === ""
+      ? NaN
+      : Number(rawRating);
   return {
     item: item?.id ? item : selectedResult.item,
     selectedResult: selectedResult?.item?.id ? selectedResult : null,
     recognitionResult: sanitizeRecognitionResult(draft?.recognitionResult),
     rating:
-      Number.isFinite(rating) && rating >= 1 && rating <= 10
-        ? Math.round(rating)
+      Number.isFinite(rating) && rating >= 0 && rating <= 10
+        ? Math.round(rating * 10) / 10
         : null,
     review: String(draft?.review ?? "").slice(0, 20000),
+    mode: normalizeWatchMode(draft?.mode, null),
+    modeSource: sanitizeModeSource(draft?.modeSource),
+    watchedEpisode: sanitizeWatchedEpisode(draft?.watchedEpisode, null),
+    remoteSource: normalizeWatchMode(draft?.remoteSource, null),
     updatedAt: String(draft?.updatedAt ?? new Date().toISOString()),
   };
 }
@@ -105,7 +131,7 @@ export function createRecognitionCacheStore() {
     const entries = Object.entries(drafts)
       .sort(
         ([, left], [, right]) =>
-          Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
+          draftTimestamp(right) - draftTimestamp(left),
       )
       .slice(0, MAX_DRAFTS);
     drafts = Object.fromEntries(entries);
@@ -116,6 +142,22 @@ export function createRecognitionCacheStore() {
     get(pageUrl) {
       const entry = drafts[pageKey(pageUrl)];
       return entry ? sanitizeDraft(entry) : null;
+    },
+    getLatest(options = {}) {
+      const excludedPage = options.excludePageUrl
+        ? pageKey(options.excludePageUrl)
+        : null;
+      const latest = Object.entries(drafts)
+        .filter(([key, entry]) => key !== excludedPage && sanitizeDraft(entry))
+        .sort(([, left], [, right]) =>
+          draftTimestamp(right) - draftTimestamp(left),
+        )[0];
+      if (!latest) {
+        return null;
+      }
+      const [pageUrl, entry] = latest;
+      const draft = sanitizeDraft(entry);
+      return draft ? { pageUrl, draft } : null;
     },
     save(pageUrl, draft) {
       const key = pageKey(pageUrl);

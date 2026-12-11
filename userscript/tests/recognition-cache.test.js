@@ -59,3 +59,80 @@ test("clears recognition drafts by page or anime identity", () => {
   assert.equal(store.clearItem("bangumi:1"), true);
   assert.equal(store.get("https://example.com/anime/b"), null);
 });
+
+test("returns the latest unsynced draft across pages", () => {
+  installMemoryStorage();
+  const store = createRecognitionCacheStore();
+  store.save("https://example.com/anime/old", {
+    item: { id: "bangumi:1", title: "旧草稿", names: ["旧草稿"] },
+    updatedAt: "2026-10-26T08:00:00.000Z",
+  });
+  store.save("https://example.com/anime/new?from=search", {
+    item: { id: "bangumi:2", title: "新草稿", names: ["新草稿"] },
+    rating: 10,
+    updatedAt: "2026-10-26T09:00:00.000Z",
+  });
+
+  const latest = store.getLatest();
+  assert.equal(latest.pageUrl, "https://example.com/anime/new");
+  assert.equal(latest.draft.item.id, "bangumi:2");
+  assert.equal(latest.draft.rating, 10);
+
+  const fallback = store.getLatest({
+    excludePageUrl: "https://example.com/anime/new",
+  });
+  assert.equal(fallback.pageUrl, "https://example.com/anime/old");
+  assert.equal(fallback.draft.item.id, "bangumi:1");
+});
+
+test("handles invalid draft timestamps when finding the latest draft", () => {
+  installMemoryStorage();
+  const store = createRecognitionCacheStore();
+  store.save("https://example.com/anime/invalid", {
+    item: { id: "bangumi:1", title: "无效时间", names: ["无效时间"] },
+    updatedAt: "not-a-date",
+  });
+  store.save("https://example.com/anime/valid", {
+    item: { id: "bangumi:2", title: "有效时间", names: ["有效时间"] },
+    updatedAt: "2026-10-26T09:00:00.000Z",
+  });
+
+  assert.equal(store.getLatest().draft.item.id, "bangumi:2");
+  assert.equal(store.get("https://example.com/anime/invalid").item.id, "bangumi:1");
+});
+
+test("persists optional watching draft metadata and sanitizes legacy drafts", () => {
+  const memory = installMemoryStorage();
+  memory.set(
+    "bangumi-scout.recognition-drafts.v1",
+    JSON.stringify({
+      "https://example.com/legacy": {
+        item: { id: "bangumi:1", title: "旧番", names: ["旧番"] },
+        rating: 8,
+        review: "旧短评",
+        updatedAt: "2026-09-01T00:00:00.000Z",
+      },
+    }),
+  );
+  const store = createRecognitionCacheStore();
+  const legacy = store.get("https://example.com/legacy");
+  assert.equal(legacy.rating, 8);
+  assert.equal(legacy.mode, null);
+  assert.equal(legacy.watchedEpisode, null);
+  assert.equal(legacy.remoteSource, null);
+
+  store.save("https://example.com/watching", {
+    item: { id: "bangumi:2", title: "新番", names: ["新番"] },
+    rating: 9,
+    review: "每周必追",
+    mode: "watching",
+    modeSource: "remote",
+    watchedEpisode: 7,
+    remoteSource: "watching",
+  });
+  const restored = store.get("https://example.com/watching");
+  assert.equal(restored.mode, "watching");
+  assert.equal(restored.modeSource, "remote");
+  assert.equal(restored.watchedEpisode, 7);
+  assert.equal(restored.remoteSource, "watching");
+});

@@ -17,10 +17,14 @@ MyAnimeLife 仓库中的油猴脚本模块。个人评分和短评会先保存�
 - 在 Bilibili 个人追番页点击识别后，自动分页请求追番接口并汇总全部条目；接口受限时降级为扫描当前页面已渲染的番剧卡片。
 - 追番列表支持逐项多选、全选可导入项和一次批量同步；每条新记录默认未评分、无评价，已有记录会自动跳过并保留原评分与评价。
 - 候选结果可以直接点选；选中后候选区会自动收起并进入评分/短评区，也可随时点“重新选择”展开。
+- 选定带有 Bangumi 索引条目的番剧后，可以直接打开对应的 Bangumi 条目页面；没有 Bangumi ID 时不会显示该入口。
 - 可以填写 1-10 分个人评分和 20000 字短评，并优先保存在本机油猴存储中。
+- 再次打开面板时优先恢复当前页面草稿；当前页面没有草稿时，直接载入最近保存且尚未同步的番剧、评分和短评，不会因此自动发起识别、AI 或 GitHub 请求。
 - 评分/短评区使用大封面作为主视觉；封面可点击查看大图，短评失焦后会切换为适合截图分享的排印展示，点击即可继续编辑。
 - 识别面板支持拖拽右下角同时调整宽度和高度，尺寸会保存在本机；内部布局会随宽度自适应，窄屏下仍保持封面、评分和短评的结构。
-- 可以从模板生成的个人仓库按需读取完整 JSONL，并将修改覆盖写回 `data/anime.jsonl` 和 `data/anime-index.jsonl`。
+- 支持“正在追”与“追完归档”两种状态：根据 `bangumi-data` 开播/完结与放送信息自动给出默认状态，并可手动切换；在追记录可维护评分、短评与追到集数（`0-9999`），独立写入 `data/watching.jsonl`。
+- 严禁把已归档（`data/anime.jsonl` 中未删除）的番剧再次加入正在追；识别到正在追记录（含本地/远端缓存）时，面板会展示提示条与一键“追完归档”按钮，在单次原子提交中写入 `data/anime.jsonl`、重建 `data/anime-index.jsonl` 并移出 `data/watching.jsonl`。
+- 可以从模板生成的个人仓库按需读取完整 JSONL，并将修改原子写回 `data/anime.jsonl`、`data/anime-index.jsonl` 与 `data/watching.jsonl`。
 - 封面优先使用 Bilibili PGC 元数据；没有时通过 Bangumi subject ID 查询并缓存。
 - 识别面板可以手动关闭、拖动位置、调整尺寸，或收起为贴附屏幕左/右侧的“番剧”标签。
 
@@ -44,21 +48,23 @@ MyAnimeLife 仓库中的油猴脚本模块。个人评分和短评会先保存�
 
 1. 运行 `npm install && npm run build`。
 2. 在 Tampermonkey 中安装 [`dist/anime-index.user.js`](dist/anime-index.user.js)。
-3. 打开下方支持的影视或动漫网站，右下角会出现识别入口；首次点击才读取并识别当前页面。其他网站不会启用脚本。
+3. 脚本会加载到所有 HTTP/HTTPS 页面。下方支持站点显示常规右下角悬浮入口；其他网站显示紧贴右下角的侧边入口，点击后才读取索引并识别当前页面。
 4. 通过 Tampermonkey 的脚本菜单选择“Bangumi Scout 设置”，配置索引、DeepSeek 和 GitHub 仓库。
 
 设置没有放进网页内的识别面板。当前项目是油猴脚本，不是传统 Chrome 扩展，因此没有浏览器层面的 `options_ui`；Tampermonkey 脚本菜单就是对应的扩展设置入口。
 
-## 启用网站
+## 站点模式
 
-脚本的 `@match` 和运行时域名守卫都使用同一份白名单。当前覆盖：
+脚本使用 `*://*/*` 加载到所有 HTTP/HTTPS 页面，并通过域名列表决定入口形态。下方站点使用常规右下角悬浮模式：
 
 - 中国大陆：哔哩哔哩、哔哩哔哩国际版、Bangumi、AcFun、爱奇艺、腾讯视频、优酷、芒果 TV、搜狐视频、PPTV、1905 电影网、乐视、豆瓣
 - 日本与华语动漫：巴哈姆特动画疯、Niconico、ABEMA、U-NEXT、d Anime Store、Annict、Filmarks
 - 国际影视：Crunchyroll、Netflix、Prime Video、Disney+、Hulu、Max、Apple TV、Viki、WeTV、Viu
 - 资料与评分：MyAnimeList、AniList、AniDB、Kitsu、Shikimori、Simkl、Trakt、IMDb、TMDB、TheTVDB
 
-未列出的域名不会注入入口。需要新增站点时，在 `src/core/site-allowlist.js` 的 `ENABLED_SITE_DOMAINS` 中添加域名后重新运行 `npm run build`。
+未列出的域名使用紧凑的贴边隐藏模式：入口折叠为右下角窄标签，点击后展开完整面板。被动模式不会在网页加载时初始化或下载索引；第一次打开面板、识别页面或手动刷新索引时才启动。需要调整常驻站点时，在 `src/core/site-allowlist.js` 的 `ENABLED_SITE_DOMAINS` 中添加或移除域名后重新运行 `npm run build`。
+
+面板会在点击网页其他区域、窗口失焦、切换标签页或进入视频全屏时自动收起。Fullscreen API 全屏期间整个脚本宿主保持隐藏，退出全屏后只恢复紧凑入口；Bilibili Web 全屏会读取播放器的 `data-screen` 状态执行相同处理。用户仍可点击标题栏的隐藏按钮、关闭按钮，或按面板内的 `Escape` 主动收起。
 
 主要设置项：
 

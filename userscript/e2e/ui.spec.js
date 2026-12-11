@@ -58,6 +58,23 @@ async function routeBilibiliFollowPage(page) {
   });
 }
 
+async function routeUnrelatedPage(page) {
+  await page.route("**/demo/unrelated.html", async (route) => {
+    await route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html>
+<html lang="zh-CN">
+  <head><meta charset="utf-8" /><title>无关页面</title></head>
+  <body>
+    <main><h1>与番剧无关的页面</h1></main>
+    <script src="/demo/preview-mock.js"></script>
+    <script src="/dist/anime-index.user.js"></script>
+  </body>
+</html>`,
+    });
+  });
+}
+
 test("recognizes only after a click and opens separate extension settings", async ({
   page,
 }) => {
@@ -71,8 +88,18 @@ test("recognizes only after a click and opens separate extension settings", asyn
 
   const host = page.locator("#bangumi-scout-host");
   await expect(host.locator(".scout-panel")).toBeHidden();
-  await expect(host.locator(".scout-launcher")).toBeVisible();
+  const launcher = host.locator(".scout-launcher");
+  await expect(launcher).toBeVisible();
+  await expect(launcher).toHaveAttribute("data-site-mode", "passive");
+  await expect(launcher).toHaveClass(/is-side-docked/);
+  await expect(launcher).toHaveClass(/is-docked-right/);
+  expect(await page.evaluate(() => window.BangumiScout.getSiteMode())).toBe(
+    "passive",
+  );
   await expect(host.locator(".scout-title")).toHaveText("尚未识别");
+  await expect(
+    host.getByRole("link", { name: "打开 Bangumi" }),
+  ).toBeHidden();
   await expect(host.locator('[data-view="settings"]')).toHaveCount(0);
   expect(
     await page.evaluate(
@@ -107,6 +134,9 @@ test("recognizes only after a click and opens separate extension settings", asyn
     "src",
     /^data:image\/svg\+xml/,
   );
+  await expect(
+    host.getByRole("link", { name: "打开 Bangumi" }),
+  ).toHaveAttribute("href", "https://bgm.tv/subject/525565");
   await expect(host.locator('[data-tab="settings"]')).toHaveCount(0);
   await expect(host.locator('[data-view="settings"]')).toBeHidden();
   await page.screenshot({
@@ -298,6 +328,49 @@ test("restores unsynced ratings and reviews until they are cleared", async ({
   await expect(host.locator(".scout-review")).toHaveValue("");
 });
 
+test("opens the latest unsynced draft on an unrelated page", async ({ page }) => {
+  await routeUnrelatedPage(page);
+  await page.goto("/demo/bangumi/media/md292073015.html", {
+    waitUntil: "networkidle",
+  });
+  await page.waitForFunction(() => Boolean(window.BangumiScout));
+
+  let host = page.locator("#bangumi-scout-host");
+  await host.locator(".scout-launcher").click();
+  await recognizeCurrentPage(host);
+  await host
+    .getByRole("radio", { name: "8 分", exact: true })
+    .click();
+  await host.locator(".scout-review").fill("离开原页面后仍应出现的草稿");
+  await page.waitForTimeout(400);
+
+  await page.goto("/demo/unrelated.html", { waitUntil: "networkidle" });
+  await page.waitForFunction(() => Boolean(window.BangumiScout));
+  host = page.locator("#bangumi-scout-host");
+  await host.locator(".scout-launcher").click();
+
+  await expect(host.locator(".scout-title")).toHaveText("相反的你和我");
+  await expect(host.locator(".scout-record")).toContainText(
+    "已载入最近未提交草稿",
+  );
+  await expect(
+    host.getByRole("radio", { name: "8 分", exact: true }),
+  ).toHaveAttribute("aria-checked", "true");
+  await expect(host.locator(".scout-review")).toHaveValue(
+    "离开原页面后仍应出现的草稿",
+  );
+  expect(
+    await page.evaluate(
+      () =>
+        window.__previewRequests.filter(({ url }) =>
+          ["api.bilibili.com", "api.deepseek.com", "api.github.com"].includes(
+            new URL(url).hostname,
+          ),
+        ).length,
+    ),
+  ).toBe(0);
+});
+
 test("keeps plugin typing from triggering page keyboard shortcuts", async ({
   page,
 }) => {
@@ -391,15 +464,122 @@ test("renders a presentation card, opens cover preview, and resizes fluidly", as
   expect(restored.height).toBeLessThan(before.height - 40);
 });
 
-test("does not initialize on an unrelated website", async ({ page }) => {
+test("shows a passive edge entry on unrelated websites without loading the index", async ({
+  page,
+}) => {
+  const indexRequests = [];
+  page.on("request", (request) => {
+    const hostname = new URL(request.url()).hostname;
+    if (
+      ["data.jsdelivr.com", "cdn.jsdelivr.net", "unpkg.com"].includes(hostname)
+    ) {
+      indexRequests.push(request.url());
+    }
+  });
   await page.goto("/", { waitUntil: "networkidle" });
   await page.addScriptTag({ path: userscriptPath });
-  await page.waitForTimeout(150);
+  await page.waitForFunction(() => Boolean(window.BangumiScout));
 
-  await expect(page.locator("#bangumi-scout-host")).toHaveCount(0);
+  const host = page.locator("#bangumi-scout-host");
+  const launcher = host.locator(".scout-launcher");
+  await expect(launcher).toBeVisible();
+  await expect(launcher).toHaveAttribute("data-site-mode", "passive");
+  await expect(launcher).toHaveClass(/is-side-docked/);
+  await expect(host.locator(".scout-panel")).toBeHidden();
+  const launcherBox = await launcher.boundingBox();
+  expect(launcherBox).not.toBeNull();
+  expect(launcherBox.width).toBeLessThanOrEqual(24);
+  expect(launcherBox.height).toBeLessThanOrEqual(60);
+  expect(launcherBox.x + launcherBox.width).toBeGreaterThan(1278);
+  expect(launcherBox.y + launcherBox.height).toBeGreaterThan(798);
+  expect(await page.evaluate(() => window.BangumiScout.getSiteMode())).toBe(
+    "passive",
+  );
+  expect(
+    await page.evaluate(
+      () =>
+        window.__previewRequests?.filter(({ url }) =>
+          ["api.bilibili.com", "api.deepseek.com", "api.github.com"].includes(
+            new URL(url).hostname,
+          ),
+        ).length ?? 0,
+    ),
+  ).toBe(0);
+  await page.waitForTimeout(150);
+  expect(indexRequests).toEqual([]);
+});
+
+test("collapses the expanded panel when focus leaves it", async ({ page }) => {
+  await page.goto("/demo/bangumi/media/md292073015.html", {
+    waitUntil: "networkidle",
+  });
+  await page.waitForFunction(() => Boolean(window.BangumiScout));
+
+  const host = page.locator("#bangumi-scout-host");
+  const panel = host.locator(".scout-panel");
+  await host.locator(".scout-launcher").click();
+  await expect(panel).toBeVisible();
+
+  await page.locator("body").click({ position: { x: 5, y: 5 } });
+  await expect(panel).toBeHidden();
+  await expect(host.locator(".scout-launcher")).toBeVisible();
+
+  await host.locator(".scout-launcher").click();
+  await expect(panel).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(panel).toBeHidden();
+  await expect(host.locator(".scout-launcher")).toBeVisible();
+});
+
+test("hides every plugin control while the page is fullscreen", async ({
+  page,
+}) => {
+  await page.goto("/demo/bangumi/media/md292073015.html", {
+    waitUntil: "networkidle",
+  });
+  await page.waitForFunction(() => Boolean(window.BangumiScout));
+
+  const host = page.locator("#bangumi-scout-host");
+  const panel = host.locator(".scout-panel");
+  await host.locator(".scout-launcher").click();
+  await expect(panel).toBeVisible();
+
+  await page.evaluate(() => {
+    const fullscreenTarget = document.createElement("div");
+    fullscreenTarget.id = "e2e-fullscreen-target";
+    fullscreenTarget.style.cssText = "width:100vw;height:100vh;background:#111;";
+    const button = document.createElement("button");
+    button.id = "e2e-fullscreen-trigger";
+    button.textContent = "Fullscreen";
+    button.addEventListener("click", () => fullscreenTarget.requestFullscreen());
+    fullscreenTarget.append(button);
+    document.body.append(fullscreenTarget);
+  });
+  await page.locator("#e2e-fullscreen-trigger").click();
   await expect
-    .poll(() => page.evaluate(() => Boolean(window.BangumiScout)))
-    .toBe(false);
+    .poll(() => page.evaluate(() => document.fullscreenElement?.id))
+    .toBe("e2e-fullscreen-target");
+  await expect(panel).toBeHidden();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          getComputedStyle(document.getElementById("bangumi-scout-host")).display,
+      ),
+    )
+    .toBe("none");
+
+  await page.evaluate(() => document.exitFullscreen());
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          getComputedStyle(document.getElementById("bangumi-scout-host")).display,
+      ),
+    )
+    .not.toBe("none");
+  await expect(panel).toBeHidden();
+  await expect(host.locator(".scout-launcher")).toBeVisible();
 });
 
 test("loads every Bilibili follow page and batch imports selected anime once", async ({
@@ -415,6 +595,11 @@ test("loads every Bilibili follow page and batch imports selected anime once", a
   const host = page.locator("#bangumi-scout-host");
   const launcher = host.locator(".scout-launcher");
   await expect(host.locator(".scout-panel")).toBeHidden();
+  await expect(launcher).toHaveAttribute("data-site-mode", "floating");
+  await expect(launcher).not.toHaveClass(/is-side-docked/);
+  expect(await page.evaluate(() => window.BangumiScout.getSiteMode())).toBe(
+    "floating",
+  );
   await expect(launcher).toHaveAttribute(
     "data-page-kind",
     "bilibili-follow",
@@ -658,7 +843,27 @@ test("selects a search candidate and saves a local rating draft", async ({
 
   const host = page.locator("#bangumi-scout-host");
   await host.getByRole("button", { name: "手动搜索" }).click();
-  await host.locator(".scout-search input").fill("芙莉莲");
+  const searchInput = host.locator(".scout-search input");
+  await searchInput.fill("相反的你");
+  await expect(
+    host.locator(".scout-manual-results .scout-list-row"),
+  ).toHaveCount(0);
+
+  await searchInput.press("Enter");
+  await expect(
+    host
+      .locator(".scout-manual-results .scout-list-row")
+      .filter({ hasText: "相反的你和我" })
+      .first(),
+  ).toBeVisible();
+
+  await searchInput.fill("芙莉莲");
+  await expect(
+    host
+      .locator(".scout-manual-results .scout-list-row")
+      .filter({ hasText: "葬送的芙莉莲" }),
+  ).toHaveCount(0);
+  await host.locator(".scout-search").getByRole("button", { name: "搜索" }).click();
 
   const frierenRow = host
     .locator(".scout-manual-results .scout-list-row")
@@ -711,6 +916,9 @@ test("loads and saves a rating through the configured GitHub repository", async 
   await recognizeCurrentPage(host);
 
   await expect(host.locator(".scout-title")).toHaveText("相反的你和我");
+  await expect(host.locator(".scout-confidence").first()).toHaveText(
+    "精确匹配",
+  );
   const review = host.locator('textarea[name="personal.review"]');
   await expect(review).toHaveValue("这条评价来自预览 GitHub 仓库。");
   await expect(host.getByRole("radio", { name: "8 分" })).toHaveAttribute(
