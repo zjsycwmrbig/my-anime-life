@@ -1,14 +1,56 @@
 {
   "schemaVersion": 1,
-  "lastCheckedAt": "2026-12-13T03:41:00.111Z",
+  "lastCheckedAt": "2026-12-13T03:52:51.654Z",
   "lastCheckedSlot": "",
-  "lastNotifiedAt": "2026-12-13T03:41:00.111Z",
+  "lastNotifiedAt": "2026-12-13T03:52:51.654Z",
   "subjects": {
     "91205": {
       "completedNotified": true,
       "lastAiredNotified": 12,
       "lastWatchedAtNotify": 0,
-      "notifiedAt": "2026-12-13T03:41:00.111Z"
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "536270": {
+      "completedNotified": false,
+      "lastAiredNotified": 11,
+      "lastWatchedAtNotify": 2,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "567896": {
+      "completedNotified": false,
+      "lastAiredNotified": 11,
+      "lastWatchedAtNotify": 11,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "612608": {
+      "completedNotified": false,
+      "lastAiredNotified": 7,
+      "lastWatchedAtNotify": 4,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "625799": {
+      "completedNotified": false,
+      "lastAiredNotified": 10,
+      "lastWatchedAtNotify": 10,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "634587": {
+      "completedNotified": false,
+      "lastAiredNotified": 9,
+      "lastWatchedAtNotify": 10,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "634708": {
+      "completedNotified": false,
+      "lastAiredNotified": 10,
+      "lastWatchedAtNotify": 6,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
+    },
+    "664389": {
+      "completedNotified": false,
+      "lastAiredNotified": 10,
+      "lastWatchedAtNotify": 9,
+      "notifiedAt": "2026-12-13T03:52:51.654Z"
     }
   }
 }
