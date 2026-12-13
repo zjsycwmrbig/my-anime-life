@@ -53,12 +53,22 @@
       "weekday": 5,
       "hour": 20,
       "timezone": "Asia/Shanghai",
-      "triggerMode": "completed",
+      "triggerMode": "all",
       "backlogThreshold": 4,
       "airedThreshold": 12,
       "includePlanToWatch": false,
       "includeCover": true,
       "siteUrl": ""
     }
+  },
+  "mangaPrompt": {
+    "noSpoilers": true,
+    "includeDifferences": true,
+    "includeLatestGap": true,
+    "includeSourceMeta": true,
+    "extraInstruction": "",
+    "watchingTemplate": "",
+    "completedTemplate": "",
+    "planToWatchTemplate": ""
   }
 }
