@@ -1,56 +1,56 @@
 {
   "schemaVersion": 1,
-  "lastCheckedAt": "2026-12-13T03:52:51.654Z",
-  "lastCheckedSlot": "",
-  "lastNotifiedAt": "2026-12-13T03:52:51.654Z",
+  "lastCheckedAt": "2026-12-18T14:44:12.495Z",
+  "lastCheckedSlot": "weekly:2026-12-13:5:20",
+  "lastNotifiedAt": "2026-12-18T14:44:12.495Z",
   "subjects": {
-    "91205": {
-      "completedNotified": true,
-      "lastAiredNotified": 12,
-      "lastWatchedAtNotify": 0,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
-    },
     "536270": {
       "completedNotified": false,
       "lastAiredNotified": 11,
-      "lastWatchedAtNotify": 2,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "lastWatchedAtNotify": 11,
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     },
     "567896": {
       "completedNotified": false,
       "lastAiredNotified": 11,
       "lastWatchedAtNotify": 11,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     },
     "612608": {
       "completedNotified": false,
-      "lastAiredNotified": 7,
-      "lastWatchedAtNotify": 4,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "lastAiredNotified": 8,
+      "lastWatchedAtNotify": 7,
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     },
     "625799": {
       "completedNotified": false,
-      "lastAiredNotified": 10,
-      "lastWatchedAtNotify": 10,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "lastAiredNotified": 11,
+      "lastWatchedAtNotify": 11,
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     },
     "634587": {
       "completedNotified": false,
-      "lastAiredNotified": 9,
-      "lastWatchedAtNotify": 10,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "lastAiredNotified": 10,
+      "lastWatchedAtNotify": 11,
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     },
     "634708": {
       "completedNotified": false,
-      "lastAiredNotified": 10,
+      "lastAiredNotified": 11,
       "lastWatchedAtNotify": 6,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
+    },
+    "646154": {
+      "completedNotified": false,
+      "lastAiredNotified": 11,
+      "lastWatchedAtNotify": 2,
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     },
     "664389": {
       "completedNotified": false,
       "lastAiredNotified": 10,
       "lastWatchedAtNotify": 9,
-      "notifiedAt": "2026-12-13T03:52:51.654Z"
+      "notifiedAt": "2026-12-18T14:44:12.495Z"
     }
   }
 }
