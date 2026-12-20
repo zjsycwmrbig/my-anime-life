@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createGithubRecordsService } from "../src/core/github-records.js";
 import {
   EPISODE_PAGE_SIZE,
   MAX_WATCHED_EPISODE,
@@ -12,8 +13,19 @@ import {
   hasNumericRating,
   inferWatchMode,
   isActiveRecord,
+  WATCHING_SHELF_FILTERS,
+  buildWatchingShelfPageModel,
+  filterWatchingShelfRecords,
+  hasDraftContent,
+  isDraftAlreadyArchived,
+  isInitialOpenDraft,
+  isPendingUnsyncedDraft,
+  matchesRemoteRecordContent,
   normalizeWatchMode,
+  normalizeWatchingShelfRecords,
+  resolveWatchingRepoConfig,
   parseWatchedEpisodeInput,
+  resolveLatestWatchableEpisode,
   sanitizeWatchedEpisode,
 } from "../src/core/watching.js";
 
@@ -162,4 +174,295 @@ test("extracts optional total episodes and builds paginated episode windows", ()
   assert.equal(unknown.start, 25);
   assert.equal(unknown.end, 48);
   assert.equal(unknown.hasNext, true);
+});
+
+test("resolves latest watchable episode state for catch-up button", () => {
+  assert.deepEqual(
+    resolveLatestWatchableEpisode({ airedEpisodes: 7, totalEpisodes: 12 }),
+    { episode: 7, status: "aired" },
+  );
+  assert.deepEqual(
+    resolveLatestWatchableEpisode({ airedEpisodes: 12, totalEpisodes: 12 }),
+    { episode: 12, status: "completed" },
+  );
+  assert.deepEqual(
+    resolveLatestWatchableEpisode({ airedEpisodes: 0, totalEpisodes: 12 }),
+    { episode: null, status: "unreleased" },
+  );
+  assert.deepEqual(
+    resolveLatestWatchableEpisode({ airedEpisodes: null, totalEpisodes: 12, isEnded: true }),
+    { episode: 12, status: "completed" },
+  );
+  assert.deepEqual(
+    resolveLatestWatchableEpisode({ airedEpisodes: null, totalEpisodes: 12 }),
+    { episode: null, status: "unknown" },
+  );
+});
+
+test("detects already-archived drafts and normalizes watching shelf records", () => {
+  assert.equal(isDraftAlreadyArchived({ remoteSource: "archived" }), true);
+  assert.equal(
+    isDraftAlreadyArchived(
+      { remoteSource: null },
+      { remoteSource: "archived", syncedFromRemote: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isDraftAlreadyArchived(
+      { remoteSource: null },
+      { remoteSource: "archived", syncedFromRemote: false },
+    ),
+    false,
+  );
+  assert.equal(isDraftAlreadyArchived({ remoteSource: "watching" }), false);
+
+  const list = normalizeWatchingShelfRecords([
+    {
+      id: "bangumi:1",
+      title: "旧更新",
+      watchedEpisode: 3,
+      updatedAt: "2026-12-01T10:00:00Z",
+      externalIds: { bangumi: "1" },
+    },
+    {
+      id: "bangumi:2",
+      title: "新更新",
+      watchedEpisode: 0,
+      rating: 8.5,
+      updatedAt: "2026-12-12T10:00:00Z",
+      externalIds: { bangumi: "2" },
+    },
+    {
+      id: "bangumi:3",
+      title: "已删除",
+      deletedAt: "2026-12-13T00:00:00Z",
+      updatedAt: "2026-12-13T00:00:00Z",
+    },
+    {
+      id: "bangumi:2",
+      title: "重复条目",
+      updatedAt: "2026-12-11T10:00:00Z",
+    },
+  ]);
+  assert.deepEqual(
+    list.map((entry) => entry.id),
+    ["bangumi:2", "bangumi:1"],
+  );
+  assert.equal(list[0].watchedEpisode, 0);
+  assert.equal(list[0].rating, 8.5);
+  const withReview = normalizeWatchingShelfRecords([
+    {
+      id: "bangumi:9",
+      title: "带短评在追",
+      watchedEpisode: 4,
+      rating: 8,
+      review: "第四集节奏起飞",
+      updatedAt: "2026-12-18T10:00:00Z",
+    },
+  ]);
+  assert.equal(withReview[0].review, "第四集节奏起飞");
+});
+
+test("resolveWatchingRepoConfig reads GitHubRecordsService.getConfig() shape", () => {
+  const makeService = (github) =>
+    createGithubRecordsService({
+      settingsStore: { get: () => ({ github }) },
+    });
+
+  const enabled = makeService({
+    enabled: true,
+    repositoryUrl: "https://github.com/zjsycwmrbig/MyAnimeLife.git",
+    branch: "main",
+    token: "secret",
+  });
+  const resolved = resolveWatchingRepoConfig(enabled.getConfig());
+  assert.ok(resolved);
+  assert.equal(resolved.repoKey, "zjsycwmrbig/MyAnimeLife@main");
+  assert.equal(
+    resolved.config.urls.contentsUrl,
+    "https://api.github.com/repos/zjsycwmrbig/MyAnimeLife/contents",
+  );
+
+  const disabled = makeService({
+    enabled: false,
+    repositoryUrl: "https://github.com/zjsycwmrbig/MyAnimeLife",
+    branch: "main",
+  });
+  assert.equal(resolveWatchingRepoConfig(disabled.getConfig()), null);
+
+  const empty = makeService({
+    enabled: true,
+    repositoryUrl: "",
+    branch: "main",
+  });
+  assert.equal(resolveWatchingRepoConfig(empty.getConfig()), null);
+});
+
+test("matchesRemoteRecordContent detects unchanged archived and watching payloads", () => {
+  assert.equal(
+    matchesRemoteRecordContent(
+      { rating: 9, review: "  好看  ", updatedAt: "2026-12-13T04:40:00Z" },
+      { rating: "9.0", review: "好看", updatedAt: "2026-12-01T00:00:00Z" },
+      WATCH_MODES.ARCHIVED,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesRemoteRecordContent(
+      { rating: 8.5, review: "改了一句" },
+      { rating: 9, review: "好看" },
+      WATCH_MODES.ARCHIVED,
+    ),
+    false,
+  );
+  assert.equal(
+    matchesRemoteRecordContent(
+      { rating: 8, review: "", watchedEpisode: 6 },
+      { rating: 8, review: "", watchedEpisode: 6 },
+      WATCH_MODES.WATCHING,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesRemoteRecordContent(
+      { rating: 8, review: "", watchedEpisode: 7 },
+      { rating: 8, review: "", watchedEpisode: 6 },
+      WATCH_MODES.WATCHING,
+    ),
+    false,
+  );
+});
+
+test("isPendingUnsyncedDraft distinguishes saved uncommitted drafts from blank or synced entries", () => {
+  assert.equal(hasDraftContent({}), false);
+  assert.equal(hasDraftContent({ rating: 0 }), true);
+  assert.equal(hasDraftContent({ watchedEpisode: 0 }), true);
+  assert.equal(hasDraftContent({ review: "  很好看  " }), true);
+
+  assert.equal(
+    isPendingUnsyncedDraft({ rating: null, review: "", watchedEpisode: null }),
+    false,
+  );
+  assert.equal(
+    isPendingUnsyncedDraft({ rating: 8, review: "", watchedEpisode: null }),
+    true,
+  );
+  assert.equal(
+    isPendingUnsyncedDraft({ rating: null, review: "", watchedEpisode: 0 }),
+    true,
+  );
+  assert.equal(
+    isPendingUnsyncedDraft(
+      { rating: 8, review: "待提交", remoteSource: "watching" },
+      { rating: 8, review: "待提交", remoteSource: "watching", syncedFromRemote: false },
+    ),
+    true,
+  );
+  assert.equal(
+    isPendingUnsyncedDraft(
+      { rating: 8, review: "已同步", remoteSource: "watching" },
+      { rating: 8, review: "已同步", remoteSource: "watching", syncedFromRemote: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isPendingUnsyncedDraft({ rating: 9, review: "已归档", remoteSource: "archived" }),
+    false,
+  );
+  assert.equal(
+    isPendingUnsyncedDraft(
+      { rating: null, review: "" },
+      { rating: 7.5, review: "", syncedFromRemote: false },
+    ),
+    true,
+  );
+});
+
+test("isInitialOpenDraft accepts uncommitted drafts and watching drafts while skipping archived or synced non-watching entries", () => {
+  // Uncommitted draft (not synced to Git), even before typing rating/review
+  assert.equal(
+    isInitialOpenDraft({ rating: null, review: "", mode: "archived", syncedFromRemote: false }),
+    true,
+  );
+  // Watching draft (even if previously synced to watching.jsonl)
+  assert.equal(
+    isInitialOpenDraft(
+      { rating: 8, review: "追到第4集", mode: "watching", remoteSource: "watching", syncedFromRemote: true },
+      { rating: 8, review: "追到第4集", mode: "watching", remoteSource: "watching", syncedFromRemote: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isInitialOpenDraft(
+      { rating: null, review: "", mode: "watching" },
+      { rating: null, review: "", mode: "watching", syncedFromRemote: true },
+    ),
+    true,
+  );
+  // Archived draft is never shown on initial open
+  assert.equal(
+    isInitialOpenDraft({ rating: 9, review: "已归档", remoteSource: "archived" }),
+    false,
+  );
+  assert.equal(
+    isInitialOpenDraft(
+      { rating: 9, review: "已归档" },
+      { rating: 9, review: "已归档", remoteSource: "archived", syncedFromRemote: true },
+    ),
+    false,
+  );
+  // Synced non-watching draft is skipped
+  assert.equal(
+    isInitialOpenDraft(
+      { rating: 8, review: "已同步", mode: "archived", syncedFromRemote: true },
+      { rating: 8, review: "已同步", mode: "archived", syncedFromRemote: true },
+    ),
+    false,
+  );
+});
+
+test("filterWatchingShelfRecords and buildWatchingShelfPageModel filter, slice, clamp, and window pages", () => {
+  const records = Array.from({ length: 12 }, (_, index) => ({
+    id: `anime-${index + 1}`,
+    watchedEpisode: index % 3 === 0 ? 0 : index + 1,
+  }));
+  assert.equal(filterWatchingShelfRecords(records, WATCHING_SHELF_FILTERS.ALL).length, 12);
+  assert.equal(filterWatchingShelfRecords(records, WATCHING_SHELF_FILTERS.PLAN).length, 4);
+  assert.equal(filterWatchingShelfRecords(records, WATCHING_SHELF_FILTERS.WATCHING).length, 8);
+
+  const first = buildWatchingShelfPageModel(records, { page: 0, pageSize: 5 });
+  assert.equal(first.totalPages, 3);
+  assert.equal(first.start, 1);
+  assert.equal(first.end, 5);
+  assert.equal(first.items.length, 5);
+  assert.equal(first.hasPrev, false);
+  assert.equal(first.hasNext, true);
+  assert.deepEqual(first.pageTokens, [0, 1, 2]);
+
+  const clamped = buildWatchingShelfPageModel(records, { page: 99, pageSize: 5 });
+  assert.equal(clamped.currentPage, 2);
+  assert.equal(clamped.start, 11);
+  assert.equal(clamped.end, 12);
+  assert.equal(clamped.items.length, 2);
+  assert.equal(clamped.hasPrev, true);
+  assert.equal(clamped.hasNext, false);
+
+  const single = buildWatchingShelfPageModel(records.slice(0, 5), { page: 0, pageSize: 5 });
+  assert.equal(single.showPagination, false);
+  assert.deepEqual(single.pageTokens, []);
+
+  const many = Array.from({ length: 45 }, (_, index) => ({ id: `m-${index + 1}` }));
+  assert.deepEqual(
+    buildWatchingShelfPageModel(many, { page: 0, pageSize: 5 }).pageTokens,
+    [0, 1, 2, 3, "ellipsis", 8],
+  );
+  assert.deepEqual(
+    buildWatchingShelfPageModel(many, { page: 4, pageSize: 5 }).pageTokens,
+    [0, "ellipsis", 3, 4, 5, "ellipsis", 8],
+  );
+  assert.deepEqual(
+    buildWatchingShelfPageModel(many, { page: 8, pageSize: 5 }).pageTokens,
+    [0, "ellipsis", 5, 6, 7, 8],
+  );
 });

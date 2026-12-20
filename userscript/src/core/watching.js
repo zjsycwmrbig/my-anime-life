@@ -5,6 +5,12 @@ export const WATCH_MODES = {
 
 export const MAX_WATCHED_EPISODE = 9999;
 export const EPISODE_PAGE_SIZE = 24;
+export const WATCHING_SHELF_PAGE_SIZE = 5;
+export const WATCHING_SHELF_FILTERS = Object.freeze({
+  ALL: "all",
+  WATCHING: "watching",
+  PLAN: "plan",
+});
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RECENT_AIRING_WINDOW_DAYS = 140;
@@ -121,6 +127,30 @@ export function formatWatchedEpisodeProgress(value, totalEpisodes = null) {
     return total ? `待看 · 共 ${total} 集` : "待看";
   }
   return total ? `第 ${episode} / ${total} 集` : `第 ${episode} 集`;
+}
+
+export function resolveLatestWatchableEpisode({
+  airedEpisodes = null,
+  totalEpisodes = null,
+  isCompleted = false,
+  isEnded = false,
+} = {}) {
+  const aired = sanitizeWatchedEpisode(airedEpisodes, null);
+  const total = sanitizeTotalEpisodes(totalEpisodes);
+  const finished = Boolean(isCompleted || isEnded);
+  if (aired !== null && aired > 0) {
+    return {
+      episode: aired,
+      status: finished || (total !== null && aired >= total) ? "completed" : "aired",
+    };
+  }
+  if (aired === 0 && !finished) {
+    return { episode: null, status: "unreleased" };
+  }
+  if (finished && total !== null) {
+    return { episode: total, status: "completed" };
+  }
+  return { episode: null, status: "unknown" };
 }
 
 export function episodePageForValue(episode, pageSize = EPISODE_PAGE_SIZE) {
@@ -305,4 +335,260 @@ export function inferWatchMode(item, options = {}) {
     mode: WATCH_MODES.ARCHIVED,
     reason: "缺少开播日期，默认归档",
   };
+}
+
+
+export function hasDraftContent(record) {
+  if (!record || typeof record !== "object") {
+    return false;
+  }
+  return (
+    hasNumericRating(record) ||
+    Boolean(cleanString(record.review)) ||
+    sanitizeWatchedEpisode(record.watchedEpisode, null) !== null
+  );
+}
+
+export function isDraftAlreadyArchived(draft, storedRecord = null) {
+  if (!draft || typeof draft !== "object") {
+    return false;
+  }
+  if (normalizeWatchMode(draft.remoteSource, null) === WATCH_MODES.ARCHIVED) {
+    return true;
+  }
+  if (
+    storedRecord &&
+    typeof storedRecord === "object" &&
+    storedRecord.syncedFromRemote === true &&
+    normalizeWatchMode(storedRecord.remoteSource, null) === WATCH_MODES.ARCHIVED
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isPendingUnsyncedDraft(draft, storedRecord = null) {
+  if (!draft || typeof draft !== "object") {
+    return false;
+  }
+  if (isDraftAlreadyArchived(draft, storedRecord)) {
+    return false;
+  }
+  if (storedRecord && typeof storedRecord === "object") {
+    if (storedRecord.syncedFromRemote === true) {
+      return false;
+    }
+    return hasDraftContent(storedRecord) || hasDraftContent(draft);
+  }
+  if (draft.syncedFromRemote === true) {
+    return false;
+  }
+  return hasDraftContent(draft);
+}
+
+export function isInitialOpenDraft(draft, storedRecord = null) {
+  if (!draft || typeof draft !== "object") {
+    return false;
+  }
+  if (isDraftAlreadyArchived(draft, storedRecord)) {
+    return false;
+  }
+  const isWatchingDraft =
+    normalizeWatchMode(draft.mode, null) === WATCH_MODES.WATCHING ||
+    normalizeWatchMode(draft.remoteSource, null) === WATCH_MODES.WATCHING ||
+    normalizeWatchMode(storedRecord?.mode, null) === WATCH_MODES.WATCHING ||
+    normalizeWatchMode(storedRecord?.remoteSource, null) === WATCH_MODES.WATCHING;
+  if (isWatchingDraft) {
+    return true;
+  }
+  if (storedRecord && typeof storedRecord === "object") {
+    return storedRecord.syncedFromRemote !== true;
+  }
+  return draft.syncedFromRemote !== true;
+}
+
+export function filterWatchingShelfRecords(
+  records,
+  filter = WATCHING_SHELF_FILTERS.ALL,
+) {
+  if (!Array.isArray(records) || records.length === 0) {
+    return [];
+  }
+  if (filter === WATCHING_SHELF_FILTERS.PLAN) {
+    return records.filter((record) => record?.watchedEpisode === 0);
+  }
+  if (filter === WATCHING_SHELF_FILTERS.WATCHING) {
+    return records.filter((record) => record?.watchedEpisode !== 0);
+  }
+  return records;
+}
+
+function buildCompactPageTokens(currentPage, totalPages) {
+  if (totalPages <= 5) {
+    return Array.from({ length: totalPages }, (_, index) => index);
+  }
+  const tokens = [0];
+  let windowStart = Math.max(1, currentPage - 1);
+  let windowEnd = Math.min(totalPages - 2, currentPage + 1);
+  if (currentPage <= 2) {
+    windowStart = 1;
+    windowEnd = 3;
+  } else if (currentPage >= totalPages - 3) {
+    windowStart = totalPages - 4;
+    windowEnd = totalPages - 2;
+  }
+  if (windowStart > 1) {
+    tokens.push("ellipsis");
+  }
+  for (let pageIndex = windowStart; pageIndex <= windowEnd; pageIndex += 1) {
+    tokens.push(pageIndex);
+  }
+  if (windowEnd < totalPages - 2) {
+    tokens.push("ellipsis");
+  }
+  tokens.push(totalPages - 1);
+  return tokens;
+}
+
+export function buildWatchingShelfPageModel(
+  records,
+  { page = 0, pageSize = WATCHING_SHELF_PAGE_SIZE } = {},
+) {
+  const list = Array.isArray(records) ? records : [];
+  const size = Math.max(
+    1,
+    Math.min(50, Math.trunc(Number(pageSize) || WATCHING_SHELF_PAGE_SIZE)),
+  );
+  const totalItems = list.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / size));
+  const requestedPage = Math.trunc(Number(page) || 0);
+  const currentPage = Math.max(0, Math.min(totalPages - 1, requestedPage));
+  const offset = currentPage * size;
+  const items = list.slice(offset, offset + size);
+  const start = totalItems === 0 ? 0 : offset + 1;
+  const end = totalItems === 0 ? 0 : offset + items.length;
+  return {
+    items,
+    totalItems,
+    pageSize: size,
+    currentPage,
+    totalPages,
+    start,
+    end,
+    showPagination: totalPages > 1,
+    hasPrev: currentPage > 0,
+    hasNext: currentPage < totalPages - 1,
+    pageTokens: totalPages > 1 ? buildCompactPageTokens(currentPage, totalPages) : [],
+  };
+}
+
+export function normalizeWatchingShelfRecords(records) {
+  if (!Array.isArray(records)) {
+    return [];
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const record of records) {
+    if (!isActiveRecord(record)) {
+      continue;
+    }
+    const id = cleanString(record.id);
+    const matchedTitle = cleanString(record?.match?.matchedTitle);
+    const title = cleanString(record.title) || matchedTitle;
+    if (!id || !title || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    const ext = record.externalIds && typeof record.externalIds === "object"
+      ? record.externalIds
+      : {};
+    const externalIds = {};
+    for (const key of ["bangumi", "bilibiliSeason", "bilibiliMedia", "anilist", "mal"]) {
+      const value = cleanString(ext[key]);
+      if (value) {
+        externalIds[key] = value;
+      }
+    }
+    const rating = hasNumericRating(record)
+      ? Math.round(Number(record.rating) * 10) / 10
+      : null;
+    const season =
+      record.season && typeof record.season === "object"
+        ? {
+            ...(cleanString(record.season.key) ? { key: cleanString(record.season.key) } : {}),
+            ...(cleanString(record.season.label) ? { label: cleanString(record.season.label) } : {}),
+            ...(cleanString(record.season.begin) ? { begin: cleanString(record.season.begin) } : {}),
+            ...(cleanString(record.season.end) ? { end: cleanString(record.season.end) } : {}),
+            ...(Number.isInteger(Number(record.season.year))
+              ? { year: Number(record.season.year) }
+              : {}),
+          }
+        : null;
+    normalized.push({
+      id,
+      title,
+      matchedTitle: matchedTitle || null,
+      watchedEpisode: sanitizeWatchedEpisode(record.watchedEpisode, null),
+      rating,
+      review: String(record.review ?? "").slice(0, 20000),
+      coverUrl: cleanString(record.coverUrl) || null,
+      externalIds,
+      season: season && Object.keys(season).length ? season : null,
+      updatedAt: cleanString(record.updatedAt || record.createdAt),
+    });
+  }
+  normalized.sort(
+    (left, right) =>
+      (parseDateMs(right.updatedAt) ?? 0) - (parseDateMs(left.updatedAt) ?? 0),
+  );
+  return normalized;
+}
+
+export function resolveWatchingRepoConfig(config) {
+  if (!config || typeof config !== "object" || !config.enabled) {
+    return null;
+  }
+  const fullName = cleanString(config.urls?.fullName);
+  const contentsUrl = cleanString(config.urls?.contentsUrl);
+  if (!fullName || !contentsUrl) {
+    return null;
+  }
+  const branch = cleanString(config.branch) || "main";
+  return {
+    config,
+    repoKey: `${fullName}@${branch}`,
+  };
+}
+
+function normalizeComparableRating(value) {
+  if (value === null || value === undefined || String(value).trim() === "") {
+    return null;
+  }
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric >= 0 && numeric <= 10
+    ? Math.round(numeric * 10) / 10
+    : null;
+}
+
+export function matchesRemoteRecordContent(
+  localRecord,
+  remoteRecord,
+  remoteSource = WATCH_MODES.ARCHIVED,
+) {
+  if (!localRecord || !remoteRecord) {
+    return false;
+  }
+  const sameRating =
+    normalizeComparableRating(localRecord.rating) ===
+    normalizeComparableRating(remoteRecord.rating);
+  const sameReview =
+    String(localRecord.review ?? "").trim() ===
+    String(remoteRecord.review ?? "").trim();
+  if (normalizeWatchMode(remoteSource, WATCH_MODES.ARCHIVED) === WATCH_MODES.ARCHIVED) {
+    return sameRating && sameReview;
+  }
+  const sameEpisode =
+    sanitizeWatchedEpisode(localRecord.watchedEpisode, null) ===
+    sanitizeWatchedEpisode(remoteRecord.watchedEpisode, null);
+  return sameRating && sameReview && sameEpisode;
 }

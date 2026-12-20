@@ -2,7 +2,7 @@
 // @name         Bangumi Scout - 番剧识别助手
 // @name:zh-CN   Bangumi Scout - 番剧识别助手
 // @namespace    local.anime-index-userscript
-// @version      0.6.0
+// @version      0.8.4
 // @description  使用本地番剧索引、正则候选、模糊搜索与 DeepSeek 辅助识别当前番剧
 // @author       local
 // @match        *://*/*
@@ -952,801 +952,6 @@ query ($id: Int, $idMal: Int) {
     return lines.join("\n");
   }
 
-  // src/core/settings.js
-  var SETTINGS_KEY = "bangumi-scout.settings.v1";
-  var INDEX_SOURCES = Object.freeze({
-    BANGUMI_DATA: "bangumi-data",
-    CUSTOM: "custom"
-  });
-  var UPDATE_FREQUENCIES = Object.freeze({
-    STARTUP: "startup",
-    DAILY: "daily",
-    WEEKLY: "weekly",
-    MANUAL: "manual"
-  });
-  var DEFAULT_SETTINGS = Object.freeze({
-    index: {
-      enabled: true,
-      source: INDEX_SOURCES.BANGUMI_DATA,
-      customIndexUrl: "",
-      updateFrequency: UPDATE_FREQUENCIES.DAILY
-    },
-    matching: {
-      fuzzyThreshold: 0.42,
-      useRegexCandidates: true,
-      autoAiThreshold: 0.62
-    },
-    ai: {
-      enabled: false,
-      autoFallback: false,
-      apiKey: "",
-      baseUrl: "https://api.deepseek.com",
-      model: "deepseek-chat",
-      maxContextChars: 6e3
-    },
-    github: {
-      enabled: false,
-      repositoryUrl: "",
-      token: "",
-      branch: "main",
-      lastSyncedAt: ""
-    },
-    mangaPrompt: {
-      ...DEFAULT_MANGA_PROMPT_CONFIG
-    },
-    ui: {
-      launcherVisible: true,
-      panelWidth: 420,
-      panelHeight: 680
-    }
-  });
-  function clone(value) {
-    return JSON.parse(JSON.stringify(value));
-  }
-  function mergeSettings(base, incoming) {
-    const result = clone(base);
-    if (!incoming || typeof incoming !== "object") {
-      return result;
-    }
-    for (const section of Object.keys(result)) {
-      if (incoming[section] && typeof incoming[section] === "object" && !Array.isArray(incoming[section])) {
-        Object.assign(result[section], incoming[section]);
-      }
-    }
-    return sanitizeSettings(result);
-  }
-  function sanitizeSettings(input) {
-    const settings = mergeRawDefaults(input);
-    settings.index.enabled = Boolean(settings.index.enabled);
-    settings.index.source = Object.values(INDEX_SOURCES).includes(
-      settings.index.source
-    ) ? settings.index.source : INDEX_SOURCES.BANGUMI_DATA;
-    settings.index.customIndexUrl = String(
-      settings.index.customIndexUrl ?? ""
-    ).trim();
-    settings.index.updateFrequency = Object.values(UPDATE_FREQUENCIES).includes(
-      settings.index.updateFrequency
-    ) ? settings.index.updateFrequency : UPDATE_FREQUENCIES.DAILY;
-    settings.matching.fuzzyThreshold = clampNumber(
-      settings.matching.fuzzyThreshold,
-      0.15,
-      0.8,
-      0.42
-    );
-    settings.matching.useRegexCandidates = Boolean(
-      settings.matching.useRegexCandidates
-    );
-    settings.matching.autoAiThreshold = clampNumber(
-      settings.matching.autoAiThreshold,
-      0.3,
-      0.95,
-      0.62
-    );
-    settings.ai.enabled = Boolean(settings.ai.enabled);
-    settings.ai.autoFallback = Boolean(settings.ai.autoFallback);
-    settings.ai.apiKey = String(settings.ai.apiKey ?? "").trim();
-    settings.ai.baseUrl = String(settings.ai.baseUrl ?? "").trim() || "https://api.deepseek.com";
-    settings.ai.model = String(settings.ai.model ?? "").trim() || "deepseek-chat";
-    settings.ai.maxContextChars = Math.round(
-      clampNumber(settings.ai.maxContextChars, 1e3, 16e3, 6e3)
-    );
-    settings.github.enabled = Boolean(settings.github.enabled);
-    settings.github.repositoryUrl = String(
-      settings.github.repositoryUrl ?? ""
-    ).trim();
-    settings.github.token = String(settings.github.token ?? "").trim();
-    settings.github.branch = String(settings.github.branch ?? "").trim() || "main";
-    settings.github.lastSyncedAt = String(
-      settings.github.lastSyncedAt ?? ""
-    ).trim();
-    settings.mangaPrompt = normalizeMangaPromptConfig(settings.mangaPrompt);
-    settings.ui.launcherVisible = Boolean(settings.ui.launcherVisible);
-    settings.ui.panelWidth = Math.round(
-      clampNumber(settings.ui.panelWidth, 340, 1100, 420)
-    );
-    settings.ui.panelHeight = Math.round(
-      clampNumber(settings.ui.panelHeight, 420, 1e3, 680)
-    );
-    return settings;
-  }
-  function mergeRawDefaults(input) {
-    const result = clone(DEFAULT_SETTINGS);
-    if (!input || typeof input !== "object") {
-      return result;
-    }
-    for (const section of Object.keys(result)) {
-      if (input[section] && typeof input[section] === "object") {
-        Object.assign(result[section], input[section]);
-      }
-    }
-    return result;
-  }
-  function clampNumber(value, min, max, fallback) {
-    const number = Number(value);
-    if (!Number.isFinite(number)) {
-      return fallback;
-    }
-    return Math.min(max, Math.max(min, number));
-  }
-  function rawGet(key, fallback) {
-    if (typeof GM_getValue === "function") {
-      return GM_getValue(key, fallback);
-    }
-    try {
-      return localStorage.getItem(key) ?? fallback;
-    } catch {
-      return fallback;
-    }
-  }
-  function rawSet(key, value) {
-    if (typeof GM_setValue === "function") {
-      GM_setValue(key, value);
-      return;
-    }
-    try {
-      localStorage.setItem(key, value);
-    } catch {
-    }
-  }
-  function loadSettings() {
-    const stored = rawGet(SETTINGS_KEY, "");
-    if (!stored) {
-      return clone(DEFAULT_SETTINGS);
-    }
-    try {
-      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
-      return mergeSettings(DEFAULT_SETTINGS, parsed);
-    } catch {
-      return clone(DEFAULT_SETTINGS);
-    }
-  }
-  function createSettingsStore() {
-    let value = loadSettings();
-    const listeners = /* @__PURE__ */ new Set();
-    function notify() {
-      for (const listener of listeners) {
-        listener(clone(value));
-      }
-    }
-    return {
-      get() {
-        return clone(value);
-      },
-      update(patch) {
-        value = mergeSettings(value, patch);
-        rawSet(SETTINGS_KEY, JSON.stringify(value));
-        notify();
-        return clone(value);
-      },
-      reset() {
-        value = clone(DEFAULT_SETTINGS);
-        rawSet(SETTINGS_KEY, JSON.stringify(value));
-        notify();
-        return clone(value);
-      },
-      subscribe(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      }
-    };
-  }
-
-  // src/core/site-allowlist.js
-  var ENABLED_SITE_DOMAINS = Object.freeze([
-    "bilibili.com",
-    "bilibili.tv",
-    "bangumi.tv",
-    "bgm.tv",
-    "acfun.cn",
-    "iqiyi.com",
-    "iq.com",
-    "v.qq.com",
-    "youku.com",
-    "mgtv.com",
-    "tv.sohu.com",
-    "pptv.com",
-    "1905.com",
-    "le.com",
-    "douban.com",
-    "imdb.com",
-    "themoviedb.org",
-    "thetvdb.com",
-    "myanimelist.net",
-    "anilist.co",
-    "anidb.net",
-    "annict.com",
-    "filmarks.com",
-    "kitsu.app",
-    "shikimori.one",
-    "simkl.com",
-    "trakt.tv",
-    "crunchyroll.com",
-    "netflix.com",
-    "primevideo.com",
-    "disneyplus.com",
-    "hulu.com",
-    "hulu.jp",
-    "max.com",
-    "hbomax.com",
-    "tv.apple.com",
-    "viki.com",
-    "wetv.vip",
-    "viu.com",
-    "ani.gamer.com.tw",
-    "nicovideo.jp",
-    "abema.tv",
-    "unext.jp",
-    "animestore.docomo.ne.jp"
-  ]);
-  var SITE_MODES = Object.freeze({
-    FLOATING: "floating",
-    PASSIVE: "passive"
-  });
-  function normalizedHostname(value) {
-    return String(value ?? "").trim().toLocaleLowerCase().replace(/\.$/u, "");
-  }
-  function isEnabledSite(input) {
-    let url;
-    try {
-      url = input instanceof URL ? input : new URL(String(input ?? ""));
-    } catch {
-      return false;
-    }
-    if (!["http:", "https:"].includes(url.protocol)) {
-      return false;
-    }
-    const hostname = normalizedHostname(url.hostname);
-    return ENABLED_SITE_DOMAINS.some(
-      (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
-    );
-  }
-  function siteModeForUrl(input) {
-    return isEnabledSite(input) ? SITE_MODES.FLOATING : SITE_MODES.PASSIVE;
-  }
-
-  // src/core/watching.js
-  var WATCH_MODES = {
-    ARCHIVED: "archived",
-    WATCHING: "watching"
-  };
-  var MAX_WATCHED_EPISODE = 9999;
-  var EPISODE_PAGE_SIZE = 24;
-  var DAY_MS = 24 * 60 * 60 * 1e3;
-  var RECENT_AIRING_WINDOW_DAYS = 140;
-  var ACTIVE_BROADCAST_WINDOW_DAYS = 400;
-  var UPCOMING_WINDOW_DAYS = 60;
-  function cleanString(value) {
-    return String(value ?? "").trim();
-  }
-  function parseDateMs(value) {
-    const text = cleanString(value);
-    if (!text) {
-      return null;
-    }
-    const timestamp2 = Date.parse(text);
-    return Number.isFinite(timestamp2) ? timestamp2 : null;
-  }
-  function normalizeWatchMode(value, fallback = null) {
-    return value === WATCH_MODES.WATCHING || value === WATCH_MODES.ARCHIVED ? value : fallback;
-  }
-  function isActiveRecord(record) {
-    return Boolean(record && !cleanString(record.deletedAt));
-  }
-  function hasNumericRating(record) {
-    const rating = record?.rating;
-    if (rating === null || rating === void 0 || cleanString(rating) === "") {
-      return false;
-    }
-    const numeric = Number(rating);
-    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 10;
-  }
-  function sanitizeWatchedEpisode(value, fallback = null) {
-    if (value === null || value === void 0 || cleanString(value) === "") {
-      return fallback;
-    }
-    const numeric = Number(value);
-    if (!Number.isInteger(numeric) || numeric < 0 || numeric > MAX_WATCHED_EPISODE) {
-      return fallback;
-    }
-    return numeric;
-  }
-  function sanitizeTotalEpisodes(value) {
-    if (value === null || value === void 0 || cleanString(value) === "") {
-      return null;
-    }
-    const numeric = Number(value);
-    if (!Number.isInteger(numeric) || numeric < 1 || numeric > MAX_WATCHED_EPISODE) {
-      return null;
-    }
-    return numeric;
-  }
-  function extractItemTotalEpisodes(item) {
-    if (!item || typeof item !== "object") {
-      return null;
-    }
-    return sanitizeTotalEpisodes(item.totalEpisodes) ?? sanitizeTotalEpisodes(item.total_episodes) ?? sanitizeTotalEpisodes(item.eps) ?? sanitizeTotalEpisodes(item.episodes);
-  }
-  function parseWatchedEpisodeInput(value) {
-    if (value === null || value === void 0 || cleanString(value) === "") {
-      return null;
-    }
-    const raw = cleanString(value);
-    if (!/^\d+$/u.test(raw)) {
-      throw new Error(`追番集数必须是 0 到 ${MAX_WATCHED_EPISODE} 的整数`);
-    }
-    const numeric = Number.parseInt(raw, 10);
-    if (!Number.isInteger(numeric) || numeric < 0 || numeric > MAX_WATCHED_EPISODE) {
-      throw new Error(`追番集数必须是 0 到 ${MAX_WATCHED_EPISODE} 的整数`);
-    }
-    return numeric;
-  }
-  function formatWatchedEpisode(value) {
-    const episode = sanitizeWatchedEpisode(value);
-    if (episode === null) {
-      return "未记录";
-    }
-    if (episode === 0) {
-      return "待看";
-    }
-    return `第 ${episode} 集`;
-  }
-  function formatWatchedEpisodeProgress(value, totalEpisodes = null) {
-    const episode = sanitizeWatchedEpisode(value);
-    const total = sanitizeTotalEpisodes(totalEpisodes);
-    if (episode === null) {
-      return total ? `未记录 / 共 ${total} 集` : "未记录";
-    }
-    if (episode === 0) {
-      return total ? `待看 · 共 ${total} 集` : "待看";
-    }
-    return total ? `第 ${episode} / ${total} 集` : `第 ${episode} 集`;
-  }
-  function episodePageForValue(episode, pageSize = EPISODE_PAGE_SIZE) {
-    const size = Math.max(
-      1,
-      Math.min(100, Math.trunc(Number(pageSize) || EPISODE_PAGE_SIZE))
-    );
-    const value = sanitizeWatchedEpisode(episode, null);
-    if (value === null || value <= 0) {
-      return 0;
-    }
-    return Math.floor((value - 1) / size);
-  }
-  function buildEpisodePageModel({
-    totalEpisodes = null,
-    selectedEpisode = null,
-    page = 0,
-    pageSize = EPISODE_PAGE_SIZE
-  } = {}) {
-    const size = Math.max(
-      1,
-      Math.min(100, Math.trunc(Number(pageSize) || EPISODE_PAGE_SIZE))
-    );
-    const knownTotal = sanitizeTotalEpisodes(totalEpisodes);
-    const selected = sanitizeWatchedEpisode(selectedEpisode, null);
-    const maxEpisode = knownTotal !== null ? Math.min(MAX_WATCHED_EPISODE, Math.max(knownTotal, selected ?? 0)) : MAX_WATCHED_EPISODE;
-    const totalPages = Math.max(1, Math.ceil(maxEpisode / size));
-    const requestedPage = Math.trunc(Number(page) || 0);
-    const currentPage = Math.max(0, Math.min(totalPages - 1, requestedPage));
-    const start = currentPage * size + 1;
-    const end = Math.min(maxEpisode, start + size - 1);
-    const episodes = [];
-    for (let number = start; number <= end; number += 1) {
-      episodes.push(number);
-    }
-    const showPagination = knownTotal === null || totalPages > 1;
-    const visiblePageCount = knownTotal !== null ? totalPages : Math.min(totalPages, Math.max(currentPage + 5, 8));
-    const ranges = [];
-    if (showPagination) {
-      for (let index = 0; index < visiblePageCount; index += 1) {
-        const rangeStart = index * size + 1;
-        const rangeEnd = Math.min(maxEpisode, rangeStart + size - 1);
-        ranges.push({
-          page: index,
-          start: rangeStart,
-          end: rangeEnd,
-          label: `${rangeStart}-${rangeEnd}`
-        });
-      }
-    }
-    return {
-      knownTotal,
-      maxEpisode,
-      pageSize: size,
-      currentPage,
-      totalPages,
-      start,
-      end,
-      episodes,
-      showPagination,
-      hasPrev: currentPage > 0,
-      hasNext: currentPage < totalPages - 1,
-      ranges
-    };
-  }
-  function inferWatchMode(item, options = {}) {
-    if (!item || typeof item !== "object") {
-      return {
-        mode: WATCH_MODES.ARCHIVED,
-        reason: "默认按追完归档处理"
-      };
-    }
-    const nowDate = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now());
-    const nowMs = Number.isFinite(nowDate.getTime()) ? nowDate.getTime() : Date.now();
-    const type = cleanString(item.type).toLocaleLowerCase();
-    const beginMs = parseDateMs(item.begin ?? item.season?.begin);
-    const endMs = parseDateMs(item.end ?? item.season?.end);
-    const hasBroadcast = Boolean(cleanString(item.broadcast));
-    if (type === "movie") {
-      if (beginMs !== null && beginMs > nowMs && (beginMs - nowMs) / DAY_MS <= UPCOMING_WINDOW_DAYS) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "即将上映新片"
-        };
-      }
-      return {
-        mode: WATCH_MODES.ARCHIVED,
-        reason: "剧场版默认按归档处理"
-      };
-    }
-    if (endMs !== null) {
-      if (endMs < nowMs) {
-        return {
-          mode: WATCH_MODES.ARCHIVED,
-          reason: "索引显示已完结"
-        };
-      }
-      if (beginMs === null || beginMs <= nowMs) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "索引显示正在连载"
-        };
-      }
-      if ((beginMs - nowMs) / DAY_MS <= UPCOMING_WINDOW_DAYS) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "即将开播新番"
-        };
-      }
-      return {
-        mode: WATCH_MODES.ARCHIVED,
-        reason: "尚未进入当季开播窗口"
-      };
-    }
-    if (beginMs !== null) {
-      const ageDays = (nowMs - beginMs) / DAY_MS;
-      if (ageDays < 0 && Math.abs(ageDays) <= UPCOMING_WINDOW_DAYS) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "即将开播新番"
-        };
-      }
-      if (ageDays >= 0 && ageDays <= RECENT_AIRING_WINDOW_DAYS) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "近期开播新番"
-        };
-      }
-      if (hasBroadcast && ageDays > RECENT_AIRING_WINDOW_DAYS && ageDays <= ACTIVE_BROADCAST_WINDOW_DAYS) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "索引显示近期连载中"
-        };
-      }
-      return {
-        mode: WATCH_MODES.ARCHIVED,
-        reason: "非近期新番，默认归档"
-      };
-    }
-    const year = Number(item.year ?? item.season?.year);
-    if (Number.isInteger(year) && year >= 1900 && year <= 2200) {
-      const currentYear = new Date(nowMs).getUTCFullYear();
-      if (year >= currentYear) {
-        return {
-          mode: WATCH_MODES.WATCHING,
-          reason: "当年作品，默认在追"
-        };
-      }
-      return {
-        mode: WATCH_MODES.ARCHIVED,
-        reason: "往年作品，默认归档"
-      };
-    }
-    return {
-      mode: WATCH_MODES.ARCHIVED,
-      reason: "缺少开播日期，默认归档"
-    };
-  }
-
-  // src/core/personal-records.js
-  var RECORDS_KEY = "bangumi-scout.personal-records.v1";
-  function sanitizeModeSource(value) {
-    return value === "auto" || value === "manual" || value === "remote" ? value : null;
-  }
-  function rawGet2(key, fallback) {
-    if (typeof GM_getValue === "function") {
-      return GM_getValue(key, fallback);
-    }
-    try {
-      return localStorage.getItem(key) ?? fallback;
-    } catch {
-      return fallback;
-    }
-  }
-  function rawSet2(key, value) {
-    if (typeof GM_setValue === "function") {
-      GM_setValue(key, value);
-      return;
-    }
-    try {
-      localStorage.setItem(key, value);
-    } catch {
-    }
-  }
-  function loadRecords() {
-    const stored = rawGet2(RECORDS_KEY, "");
-    if (!stored) {
-      return {};
-    }
-    try {
-      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function sanitizeRecord(record) {
-    const rawRating = record?.rating;
-    const rating = rawRating === null || rawRating === void 0 || String(rawRating).trim() === "" ? NaN : Number(rawRating);
-    return {
-      rating: Number.isFinite(rating) && rating >= 0 && rating <= 10 ? Math.round(rating * 10) / 10 : null,
-      review: String(record?.review ?? "").slice(0, 2e4),
-      mode: normalizeWatchMode(record?.mode, null),
-      modeSource: sanitizeModeSource(record?.modeSource),
-      watchedEpisode: sanitizeWatchedEpisode(record?.watchedEpisode, null),
-      remoteSource: normalizeWatchMode(record?.remoteSource, null),
-      syncedFromRemote: Boolean(record?.syncedFromRemote),
-      updatedAt: String(record?.updatedAt ?? "")
-    };
-  }
-  function createPersonalRecordStore() {
-    let records = loadRecords();
-    function persist() {
-      try {
-        rawSet2(RECORDS_KEY, JSON.stringify(records));
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    return {
-      get(itemId) {
-        return sanitizeRecord(records[String(itemId ?? "")]);
-      },
-      save(itemId, record, options = {}) {
-        const key = String(itemId ?? "");
-        if (!key) {
-          return null;
-        }
-        const requestedTimestamp = String(record?.updatedAt ?? "");
-        const preservedTimestamp = options.preserveUpdatedAt && Number.isFinite(Date.parse(requestedTimestamp)) ? new Date(requestedTimestamp).toISOString() : null;
-        const next = {
-          ...sanitizeRecord(record),
-          updatedAt: preservedTimestamp ?? (/* @__PURE__ */ new Date()).toISOString()
-        };
-        records = { ...records, [key]: next };
-        persist();
-        return next;
-      },
-      remove(itemId) {
-        const key = String(itemId ?? "");
-        if (!key || !Object.hasOwn(records, key)) {
-          return false;
-        }
-        const next = { ...records };
-        delete next[key];
-        records = next;
-        persist();
-        return true;
-      }
-    };
-  }
-
-  // src/core/recognition-cache.js
-  var CACHE_KEY = "bangumi-scout.recognition-drafts.v1";
-  function sanitizeModeSource2(value) {
-    return value === "auto" || value === "manual" || value === "remote" ? value : null;
-  }
-  var MAX_DRAFTS = 20;
-  function rawGet3(key, fallback) {
-    if (typeof GM_getValue === "function") {
-      return GM_getValue(key, fallback);
-    }
-    try {
-      return localStorage.getItem(key) ?? fallback;
-    } catch {
-      return fallback;
-    }
-  }
-  function rawSet3(key, value) {
-    if (typeof GM_setValue === "function") {
-      GM_setValue(key, value);
-      return;
-    }
-    try {
-      localStorage.setItem(key, value);
-    } catch {
-    }
-  }
-  function pageKey(pageUrl) {
-    try {
-      const url = new URL(pageUrl);
-      return `${url.origin}${url.pathname}`;
-    } catch {
-      return String(pageUrl ?? "");
-    }
-  }
-  function loadDrafts() {
-    const stored = rawGet3(CACHE_KEY, "");
-    if (!stored) {
-      return {};
-    }
-    try {
-      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function draftTimestamp(draft) {
-    const timestamp2 = Date.parse(String(draft?.updatedAt ?? ""));
-    return Number.isFinite(timestamp2) ? timestamp2 : 0;
-  }
-  function sanitizeRecognitionResult(result) {
-    if (!result || typeof result !== "object") {
-      return null;
-    }
-    const context = result.context ?? {};
-    return {
-      status: String(result.status ?? "unmatched"),
-      best: result.best ?? null,
-      results: Array.isArray(result.results) ? result.results.slice(0, 10) : [],
-      titleCandidates: Array.isArray(result.titleCandidates) ? result.titleCandidates.slice(0, 8) : [],
-      aiResult: result.aiResult ?? null,
-      bilibiliMetadata: result.bilibiliMetadata ?? null,
-      diagnostics: Array.isArray(result.diagnostics) ? result.diagnostics.slice(0, 8) : [],
-      context: {
-        ...context,
-        summary: String(context.summary ?? "").slice(0, 5e3),
-        comments: Array.isArray(context.comments) ? context.comments.slice(0, 8) : [],
-        titleMentions: Array.isArray(context.titleMentions) ? context.titleMentions.slice(0, 12) : []
-      }
-    };
-  }
-  function sanitizeDraft(draft) {
-    const item = draft?.item;
-    const selectedResult = draft?.selectedResult;
-    if (!item?.id && !selectedResult?.item?.id) {
-      return null;
-    }
-    const rawRating = draft?.rating;
-    const rating = rawRating === null || rawRating === void 0 || String(rawRating).trim() === "" ? NaN : Number(rawRating);
-    return {
-      item: item?.id ? item : selectedResult.item,
-      selectedResult: selectedResult?.item?.id ? selectedResult : null,
-      recognitionResult: sanitizeRecognitionResult(draft?.recognitionResult),
-      rating: Number.isFinite(rating) && rating >= 0 && rating <= 10 ? Math.round(rating * 10) / 10 : null,
-      review: String(draft?.review ?? "").slice(0, 2e4),
-      mode: normalizeWatchMode(draft?.mode, null),
-      modeSource: sanitizeModeSource2(draft?.modeSource),
-      watchedEpisode: sanitizeWatchedEpisode(draft?.watchedEpisode, null),
-      remoteSource: normalizeWatchMode(draft?.remoteSource, null),
-      updatedAt: String(draft?.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString())
-    };
-  }
-  function createRecognitionCacheStore() {
-    let drafts = loadDrafts();
-    function persist() {
-      const entries = Object.entries(drafts).sort(
-        ([, left], [, right]) => draftTimestamp(right) - draftTimestamp(left)
-      ).slice(0, MAX_DRAFTS);
-      drafts = Object.fromEntries(entries);
-      rawSet3(CACHE_KEY, JSON.stringify(drafts));
-    }
-    return {
-      get(pageUrl) {
-        const entry = drafts[pageKey(pageUrl)];
-        return entry ? sanitizeDraft(entry) : null;
-      },
-      getLatest(options = {}) {
-        const excludedPage = options.excludePageUrl ? pageKey(options.excludePageUrl) : null;
-        const latest = Object.entries(drafts).filter(([key, entry2]) => key !== excludedPage && sanitizeDraft(entry2)).sort(
-          ([, left], [, right]) => draftTimestamp(right) - draftTimestamp(left)
-        )[0];
-        if (!latest) {
-          return null;
-        }
-        const [pageUrl, entry] = latest;
-        const draft = sanitizeDraft(entry);
-        return draft ? { pageUrl, draft } : null;
-      },
-      save(pageUrl, draft) {
-        const key = pageKey(pageUrl);
-        const value = sanitizeDraft({
-          ...draft,
-          updatedAt: draft?.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString()
-        });
-        if (!key || !value) {
-          return null;
-        }
-        drafts = { ...drafts, [key]: value };
-        persist();
-        return value;
-      },
-      clear(pageUrl) {
-        const key = pageKey(pageUrl);
-        if (!drafts[key]) {
-          return false;
-        }
-        const next = { ...drafts };
-        delete next[key];
-        drafts = next;
-        persist();
-        return true;
-      },
-      clearItem(itemId) {
-        const id = String(itemId ?? "");
-        if (!id) {
-          return false;
-        }
-        const next = Object.fromEntries(
-          Object.entries(drafts).filter(
-            ([, entry]) => String(entry?.item?.id ?? "") !== id
-          )
-        );
-        if (Object.keys(next).length === Object.keys(drafts).length) {
-          return false;
-        }
-        drafts = next;
-        persist();
-        return true;
-      }
-    };
-  }
-
-  // src/core/cover-url.js
-  function normalizeCoverUrl(value) {
-    if (typeof value !== "string") {
-      return null;
-    }
-    const trimmed = value.trim();
-    if (!trimmed) {
-      return null;
-    }
-    const resolved = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
-    return /^(?:https?:\/\/|data:image\/)/iu.test(resolved) ? resolved : null;
-  }
-
   // src/core/network.js
   function gmRequest(details) {
     return new Promise((resolve, reject) => {
@@ -1953,572 +1158,107 @@ query ($id: Int, $idMal: Int) {
     return String(error ?? "未知错误");
   }
 
-  // src/recognizers/bangumi.js
-  function extractBangumiCoverUrl(subject) {
-    return [
-      subject?.images?.large,
-      subject?.images?.common,
-      subject?.images?.medium,
-      subject?.images?.small,
-      subject?.images?.grid,
-      subject?.image
-    ].map(normalizeCoverUrl).find(Boolean) ?? null;
-  }
-  function extractBangumiTotalEpisodes(subject) {
-    return sanitizeTotalEpisodes(subject?.total_episodes) ?? sanitizeTotalEpisodes(subject?.eps) ?? null;
-  }
-  async function fetchBangumiSubjectInfo(subjectId) {
-    const id = String(subjectId ?? "").trim();
-    if (!id) {
-      return { coverUrl: null, totalEpisodes: null, eps: null };
+  // src/recognizers/deepseek.js
+  function completionEndpoint(baseUrl) {
+    const trimmed = String(baseUrl ?? "").trim().replace(/\/+$/u, "");
+    if (/\/chat\/completions$/u.test(trimmed)) {
+      return trimmed;
     }
-    const subject = await requestJson(
-      `https://api.bgm.tv/v0/subjects/${encodeURIComponent(id)}`,
-      {
-        timeout: 12e3,
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "anime-index-userscript/0.3"
-        }
-      }
-    );
-    return {
-      coverUrl: extractBangumiCoverUrl(subject),
-      totalEpisodes: extractBangumiTotalEpisodes(subject),
-      eps: sanitizeTotalEpisodes(subject?.eps)
-    };
+    return `${trimmed}/chat/completions`;
   }
-  async function fetchBangumiCover(subjectId) {
-    const info = await fetchBangumiSubjectInfo(subjectId);
-    return info.coverUrl;
+  function stripCodeFence(value) {
+    return String(value ?? "").trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "").trim();
   }
-
-  // src/core/cover-cache.js
-  var COVER_CACHE_KEY = "bangumi-scout.cover-cache.v1";
-  var CACHE_LIMIT = 600;
-  var MAX_CACHE_AGE = 90 * 24 * 60 * 60 * 1e3;
-  function rawGet4(key, fallback) {
-    if (typeof GM_getValue === "function") {
-      return GM_getValue(key, fallback);
-    }
+  function parseModelJson(content) {
+    const text = stripCodeFence(content);
     try {
-      return localStorage.getItem(key) ?? fallback;
+      return JSON.parse(text);
     } catch {
-      return fallback;
+      const start = text.indexOf("{");
+      const end = text.lastIndexOf("}");
+      if (start >= 0 && end > start) {
+        return JSON.parse(text.slice(start, end + 1));
+      }
+      throw new Error("DeepSeek 未返回可解析的 JSON");
     }
   }
-  function rawSet4(key, value) {
-    if (typeof GM_setValue === "function") {
-      GM_setValue(key, value);
-      return;
+  async function requestDeepSeekJson(settings, options = {}) {
+    if (options.requireRecognitionEnabled && !settings?.ai?.enabled) {
+      throw new Error("AI 识别尚未启用");
     }
-    try {
-      localStorage.setItem(key, value);
-    } catch {
+    const apiKey = String(settings?.ai?.apiKey ?? "").trim();
+    if (!apiKey) {
+      throw new Error("请先在设置中填写 DeepSeek API Key");
     }
-  }
-  function loadCache() {
-    const stored = rawGet4(COVER_CACHE_KEY, "");
-    if (!stored) {
-      return {};
-    }
-    try {
-      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function recentCachedUrl(entry) {
-    const url = normalizeCoverUrl(entry?.url);
-    const updatedAt = Number(entry?.updatedAt);
-    return url && Number.isFinite(updatedAt) && Date.now() - updatedAt < MAX_CACHE_AGE ? url : null;
-  }
-  function trimCache(cache) {
-    return Object.fromEntries(
-      Object.entries(cache).sort(
-        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
-      ).slice(0, CACHE_LIMIT)
-    );
-  }
-  function createCoverResolver() {
-    let cache = loadCache();
-    const pending = /* @__PURE__ */ new Map();
-    async function persistCover(subjectId) {
-      try {
-        const url = await fetchBangumiCover(subjectId);
-        if (!url) {
-          return null;
-        }
-        cache = trimCache({
-          ...cache,
-          [subjectId]: { url, updatedAt: Date.now() }
-        });
-        rawSet4(COVER_CACHE_KEY, JSON.stringify(cache));
-        return url;
-      } catch {
-        return null;
-      }
-    }
-    return function resolveCover(item) {
-      const directUrl = normalizeCoverUrl(item?.coverUrl) ?? normalizeCoverUrl(item?.images?.large) ?? normalizeCoverUrl(item?.images?.common);
-      if (directUrl) {
-        return Promise.resolve(directUrl);
-      }
-      const subjectId = String(item?.sites?.bangumi ?? "").trim();
-      if (!subjectId) {
-        return Promise.resolve(null);
-      }
-      const cachedUrl = recentCachedUrl(cache[subjectId]);
-      if (cachedUrl) {
-        return Promise.resolve(cachedUrl);
-      }
-      if (!pending.has(subjectId)) {
-        pending.set(
-          subjectId,
-          persistCover(subjectId).finally(() => pending.delete(subjectId))
-        );
-      }
-      return pending.get(subjectId);
-    };
-  }
-
-  // src/core/episode-cache.js
-  var EPISODE_CACHE_KEY = "bangumi-scout.episode-cache.v1";
-  var CACHE_LIMIT2 = 600;
-  var ENDED_CACHE_AGE = 30 * 24 * 60 * 60 * 1e3;
-  var ONGOING_CACHE_AGE = 24 * 60 * 60 * 1e3;
-  function defaultRawGet(key, fallback) {
-    if (typeof GM_getValue === "function") {
-      return GM_getValue(key, fallback);
-    }
-    try {
-      return localStorage.getItem(key) ?? fallback;
-    } catch {
-      return fallback;
-    }
-  }
-  function defaultRawSet(key, value) {
-    if (typeof GM_setValue === "function") {
-      GM_setValue(key, value);
-      return;
-    }
-    try {
-      localStorage.setItem(key, value);
-    } catch {
-    }
-  }
-  function isEndedItem(item, nowMs) {
-    const raw = String(item?.end ?? item?.season?.end ?? "").trim();
-    if (!raw) {
-      return false;
-    }
-    const endMs = Date.parse(raw);
-    return Number.isFinite(endMs) && endMs < nowMs;
-  }
-  function trimCache2(cache) {
-    return Object.fromEntries(
-      Object.entries(cache).sort(
-        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
-      ).slice(0, CACHE_LIMIT2)
-    );
-  }
-  function createEpisodeCountResolver(options = {}) {
-    const fetcher = options.fetcher ?? fetchBangumiSubjectInfo;
-    const rawGet5 = options.storageGet ?? defaultRawGet;
-    const rawSet5 = options.storageSet ?? defaultRawSet;
-    const now = options.now ?? (() => Date.now());
-    function loadCache2() {
-      const stored = rawGet5(EPISODE_CACHE_KEY, "");
-      if (!stored) {
-        return {};
-      }
-      try {
-        const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
-        return parsed && typeof parsed === "object" ? parsed : {};
-      } catch {
-        return {};
-      }
-    }
-    let cache = loadCache2();
-    const pending = /* @__PURE__ */ new Map();
-    function readFreshEntry(subjectId, item) {
-      const entry = cache[subjectId];
-      if (!entry || typeof entry !== "object") {
-        return null;
-      }
-      const updatedAt = Number(entry.updatedAt);
-      if (!Number.isFinite(updatedAt)) {
-        return null;
-      }
-      const totalEpisodes = sanitizeTotalEpisodes(entry.totalEpisodes);
-      const maxAge = totalEpisodes !== null && isEndedItem(item, now()) ? ENDED_CACHE_AGE : ONGOING_CACHE_AGE;
-      if (now() - updatedAt >= maxAge) {
-        return null;
-      }
-      return {
-        totalEpisodes,
-        source: totalEpisodes !== null ? "bangumi" : "empty",
-        cached: true
-      };
-    }
-    function peek(item) {
-      const direct = extractItemTotalEpisodes(item);
-      if (direct !== null) {
-        return { totalEpisodes: direct, source: "index", cached: true };
-      }
-      const subjectId = String(item?.sites?.bangumi ?? "").trim();
-      if (!subjectId) {
-        return { totalEpisodes: null, source: "none", cached: true };
-      }
-      return readFreshEntry(subjectId, item);
-    }
-    async function persistTotalEpisodes(subjectId) {
-      try {
-        const info = await fetcher(subjectId);
-        const totalEpisodes = sanitizeTotalEpisodes(
-          info?.totalEpisodes ?? info?.eps
-        );
-        cache = trimCache2({
-          ...cache,
-          [subjectId]: {
-            totalEpisodes,
-            updatedAt: now()
-          }
-        });
-        rawSet5(EPISODE_CACHE_KEY, JSON.stringify(cache));
-        return {
-          totalEpisodes,
-          source: totalEpisodes !== null ? "bangumi" : "empty",
-          cached: false
-        };
-      } catch {
-        return {
-          totalEpisodes: null,
-          source: "error",
-          cached: false
-        };
-      }
-    }
-    function resolveEpisodeCount(item) {
-      const direct = extractItemTotalEpisodes(item);
-      if (direct !== null) {
-        return Promise.resolve({
-          totalEpisodes: direct,
-          source: "index",
-          cached: true
-        });
-      }
-      const subjectId = String(item?.sites?.bangumi ?? "").trim();
-      if (!subjectId) {
-        return Promise.resolve({
-          totalEpisodes: null,
-          source: "none",
-          cached: true
-        });
-      }
-      const cached = readFreshEntry(subjectId, item);
-      if (cached) {
-        return Promise.resolve(cached);
-      }
-      if (!pending.has(subjectId)) {
-        pending.set(
-          subjectId,
-          persistTotalEpisodes(subjectId).finally(() => pending.delete(subjectId))
-        );
-      }
-      return pending.get(subjectId);
-    }
-    resolveEpisodeCount.peek = peek;
-    return resolveEpisodeCount;
-  }
-
-  // src/core/manga-cache.js
-  var MANGA_CACHE_KEY = "bangumi-scout.manga-source-cache.v1";
-  var CACHE_LIMIT3 = 400;
-  var FINISHED_CACHE_AGE = 14 * 24 * 60 * 60 * 1e3;
-  var DEFAULT_CACHE_AGE = 24 * 60 * 60 * 1e3;
-  var INCONCLUSIVE_MEMORY_AGE = 10 * 60 * 1e3;
-  function defaultRawGet2(key, fallback) {
-    if (typeof GM_getValue === "function") {
-      return GM_getValue(key, fallback);
-    }
-    try {
-      return localStorage.getItem(key) ?? fallback;
-    } catch {
-      return fallback;
-    }
-  }
-  function defaultRawSet2(key, value) {
-    if (typeof GM_setValue === "function") {
-      GM_setValue(key, value);
-      return;
-    }
-    try {
-      localStorage.setItem(key, value);
-    } catch {
-    }
-  }
-  function trimCache3(cache) {
-    return Object.fromEntries(
-      Object.entries(cache).sort(
-        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
-      ).slice(0, CACHE_LIMIT3)
-    );
-  }
-  function buildMangaCacheKey(item) {
-    const sites = item?.sites ?? item?.externalIds ?? {};
-    const bangumiId = parsePositiveInt(sites.bangumi ?? item?.bangumiId);
-    const anilistId = parsePositiveInt(
-      sites.anilist ?? sites.aniList ?? item?.anilistId
-    );
-    const malId = parsePositiveInt(sites.mal ?? item?.malId);
-    if (bangumiId === null && anilistId === null && malId === null) {
-      return null;
-    }
-    return `bgm:${bangumiId ?? ""}|al:${anilistId ?? ""}|mal:${malId ?? ""}`;
-  }
-  function defaultResolver(item) {
-    return resolveMangaSourceResult(item, {
-      requestJson,
-      bangumiHeaders: {
-        "User-Agent": "anime-index-userscript/0.5"
+    const baseUrl = String(settings?.ai?.baseUrl ?? "").trim() || "https://api.deepseek.com";
+    const model = String(settings?.ai?.model ?? "").trim() || "deepseek-chat";
+    const requestJsonImpl = options.requestJsonImpl ?? requestJson;
+    const response = await requestJsonImpl(completionEndpoint(baseUrl), {
+      method: "POST",
+      timeout: Number.isFinite(Number(options.timeout)) ? Number(options.timeout) : 3e4,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
       },
-      timeout: 9e3
+      body: JSON.stringify({
+        model,
+        temperature: Number.isFinite(Number(options.temperature)) ? Number(options.temperature) : 0,
+        max_tokens: Number.isFinite(Number(options.maxTokens)) ? Number(options.maxTokens) : 400,
+        messages: Array.isArray(options.messages) ? options.messages : []
+      })
     });
+    const content = response?.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error("DeepSeek 返回内容为空");
+    }
+    return parseModelJson(content);
   }
-  function createMangaSourceResolver(options = {}) {
-    const fetcher = options.fetcher ?? defaultResolver;
-    const rawGet5 = options.storageGet ?? defaultRawGet2;
-    const rawSet5 = options.storageSet ?? defaultRawSet2;
-    const now = options.now ?? (() => Date.now());
-    function loadCache2() {
-      const stored = rawGet5(MANGA_CACHE_KEY, "");
-      if (!stored) {
-        return {};
-      }
-      try {
-        const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
-        return parsed && typeof parsed === "object" ? parsed : {};
-      } catch {
-        return {};
-      }
-    }
-    let cache = loadCache2();
-    const inconclusiveAt = /* @__PURE__ */ new Map();
-    const pending = /* @__PURE__ */ new Map();
-    function persistCache() {
-      cache = trimCache3(cache);
-      rawSet5(MANGA_CACHE_KEY, JSON.stringify(cache));
-    }
-    function readFreshEntry(key) {
-      const nowMs = now();
-      const entry = cache[key];
-      if (entry && typeof entry === "object") {
-        const updatedAt = Number(entry.updatedAt);
-        if (Number.isFinite(updatedAt)) {
-          const info = hasDisplayableMangaInfo(entry.info) ? entry.info : null;
-          const maxAge = info && info.status === "FINISHED" && parsePositiveInt(info.chapters) !== null ? FINISHED_CACHE_AGE : DEFAULT_CACHE_AGE;
-          if (nowMs - updatedAt < maxAge) {
-            return { hit: true, info };
-          }
-        }
-      }
-      const failedAt = inconclusiveAt.get(key);
-      if (failedAt !== void 0 && nowMs - failedAt < INCONCLUSIVE_MEMORY_AGE) {
-        return { hit: true, info: null };
-      }
-      return { hit: false, info: null };
-    }
-    async function resolve(item) {
-      const key = buildMangaCacheKey(item);
-      if (!key) {
-        return null;
-      }
-      const fresh = readFreshEntry(key);
-      if (fresh.hit) {
-        return fresh.info;
-      }
-      if (pending.has(key)) {
-        return pending.get(key);
-      }
-      const request = Promise.resolve().then(() => fetcher(item)).then((raw) => {
-        const result = raw && typeof raw === "object" && "conclusive" in raw ? raw : { info: raw ?? null, conclusive: true };
-        const info = hasDisplayableMangaInfo(result.info) ? result.info : null;
-        const timestamp2 = now();
-        if (info || result.conclusive) {
-          inconclusiveAt.delete(key);
-          cache[key] = { info, updatedAt: timestamp2 };
-          persistCache();
-        } else {
-          inconclusiveAt.set(key, timestamp2);
-        }
-        return info;
-      }).catch(() => {
-        inconclusiveAt.set(key, now());
-        return null;
-      }).finally(() => {
-        pending.delete(key);
-      });
-      pending.set(key, request);
-      return request;
-    }
-    resolve.peek = (item) => {
-      const key = buildMangaCacheKey(item);
-      if (!key) {
-        return { hit: true, info: null };
-      }
-      return readFreshEntry(key);
+  async function inferAnimeWithDeepSeek(settings, pageContext) {
+    const maxChars = settings.ai.maxContextChars;
+    const promptPayload = {
+      url: pageContext.url,
+      pageTitle: pageContext.documentTitle,
+      openGraphTitle: pageContext.openGraphTitle,
+      headings: pageContext.headings.slice(0, 4),
+      structuredDataTitles: pageContext.jsonLdTitles.slice(0, 6),
+      breadcrumb: pageContext.breadcrumb,
+      synopsis: pageContext.summary,
+      comments: pageContext.comments.slice(0, 24),
+      regexMentions: pageContext.titleMentions.slice(0, 12),
+      bilibiliMetadata: pageContext.bilibiliMetadata ? {
+        title: pageContext.bilibiliMetadata.title,
+        names: pageContext.bilibiliMetadata.names,
+        synopsis: pageContext.bilibiliMetadata.summary,
+        rating: pageContext.bilibiliMetadata.rating
+      } : null,
+      pageExcerpt: pageContext.excerpt.slice(0, maxChars)
     };
-    return resolve;
-  }
+    const parsed = await requestDeepSeekJson(settings, {
+      requireRecognitionEnabled: true,
+      temperature: 0,
+      maxTokens: 400,
+      timeout: 3e4,
+      messages: [
+        {
+          role: "system",
+          content: "你是番剧识别器。根据网页上下文判断页面正在介绍、播放或讨论的具体动画系列。页面标题、结构化数据、作品简介比评论更可靠；评论可用于补充别名和线索，但评论里也可能提到其他作品。不要把集数、播放平台、清晰度、文章标题或评论者的泛称误认为作品名。只输出 JSON。"
+        },
+        {
+          role: "user",
+          content: `${JSON.stringify(promptPayload)}
 
-  // src/core/season.js
-  var CHINESE_DIGITS = {
-    零: 0,
-    "〇": 0,
-    一: 1,
-    二: 2,
-    两: 2,
-    三: 3,
-    四: 4,
-    五: 5,
-    六: 6,
-    七: 7,
-    八: 8,
-    九: 9
-  };
-  var ROMAN_NUMERALS = {
-    i: 1,
-    ii: 2,
-    iii: 3,
-    iv: 4,
-    v: 5,
-    vi: 6,
-    vii: 7,
-    viii: 8,
-    ix: 9,
-    x: 10
-  };
-  var SEASON_PATTERNS = [
-    {
-      pattern: /第\s*([0-9一二两三四五六七八九十百零〇]+)\s*[季期部篇]/iu,
-      number: (value) => parsePositiveInteger(value)
-    },
-    {
-      pattern: /\bseason\s*0*([0-9]{1,2})\b/iu,
-      number: (value) => parsePositiveInteger(value)
-    },
-    {
-      pattern: /\b0*([0-9]{1,2})(?:st|nd|rd|th)\s+season\b/iu,
-      number: (value) => parsePositiveInteger(value)
-    },
-    {
-      pattern: /\bpart\s*0*([0-9]{1,2})\b/iu,
-      number: (value) => parsePositiveInteger(value)
-    },
-    {
-      pattern: /\bs0*([1-9][0-9]?)\b/iu,
-      number: (value) => parsePositiveInteger(value)
-    },
-    {
-      pattern: /(?:^|[\s:：·\-])([ivx]{1,8})(?=\s*(?:season|part)\b|$)/iu,
-      number: (value) => ROMAN_NUMERALS[value.toLocaleLowerCase()] ?? null
-    }
-  ];
-  function parsePositiveInteger(value) {
-    const number = Number(value);
-    return Number.isInteger(number) && number >= 1 && number <= 99 ? number : null;
-  }
-  function parseChineseNumber(value) {
-    const text = String(value ?? "").trim();
-    if (!text) {
-      return null;
-    }
-    if (/^\d+$/u.test(text)) {
-      return parsePositiveInteger(text);
-    }
-    let total = 0;
-    let current = 0;
-    for (const character of text) {
-      if (Object.hasOwn(CHINESE_DIGITS, character)) {
-        current = CHINESE_DIGITS[character];
-        continue;
-      }
-      if (character === "十") {
-        total += (current || 1) * 10;
-        current = 0;
-        continue;
-      }
-      if (character === "百") {
-        total += (current || 1) * 100;
-        current = 0;
-        continue;
-      }
-      return null;
-    }
-    const number = total + current;
-    return Number.isInteger(number) && number >= 1 && number <= 99 ? number : null;
-  }
-  function parseSeasonLabel(value) {
-    const text = String(value ?? "").normalize("NFKC").trim();
-    if (!text) {
-      return { number: null, label: null };
-    }
-    for (const candidate of SEASON_PATTERNS) {
-      const match = text.match(candidate.pattern);
-      if (!match) {
-        continue;
-      }
-      const raw = match[1];
-      const number = /^[0-9]+$/u.test(raw) ? parsePositiveInteger(raw) : candidate.number(raw) ?? parseChineseNumber(raw);
-      if (number) {
-        return {
-          number,
-          label: `第${number}季`
-        };
-      }
-    }
-    return { number: null, label: null };
-  }
-  function coerceYear(value) {
-    const match = String(value ?? "").match(/^(\d{4})/u);
-    return match ? Number(match[1]) : null;
-  }
-  function coerceSeasonNumber(value) {
-    const number = Number(value);
-    return Number.isInteger(number) && number >= 1 && number <= 99 ? number : null;
-  }
-  function createSeasonDescriptor({
-    key,
-    title,
-    names = [],
-    begin = null,
-    year = null,
-    season = null
-  } = {}) {
-    const explicitNumber = coerceSeasonNumber(season?.number);
-    const parsed = [title, ...names].map(parseSeasonLabel).find((candidate) => candidate.number);
-    const number = explicitNumber ?? parsed?.number ?? null;
-    const label = String(season?.label ?? "").trim() || parsed?.label || (number ? `第${number}季` : null);
-    const cleanKey = String(key ?? season?.key ?? "").trim() || null;
+输出格式：{"title":"作品主标题或null","alternateTitles":["别名"],"confidence":0到1,"reason":"简短依据"}。无法确定时 title 为 null。`
+        }
+      ]
+    });
+    const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
+    const alternateTitles = Array.isArray(parsed.alternateTitles) ? parsed.alternateTitles.filter((item) => typeof item === "string") : [];
     return {
-      key: cleanKey,
-      number,
-      label,
-      year: coerceYear(year) ?? coerceYear(begin)
+      title: title || null,
+      alternateTitles,
+      confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0)),
+      reason: String(parsed.reason ?? "")
     };
-  }
-  function seasonLabelFromItem(item) {
-    if (item?.season?.label) {
-      return String(item.season.label);
-    }
-    if (item?.season?.number) {
-      return `第${item.season.number}季`;
-    }
-    return parseSeasonLabel(
-      [item?.displayTitle, item?.title, ...item?.names ?? []].filter(Boolean).join(" ")
-    ).label;
   }
 
   // src/core/title-normalize.js
@@ -2667,6 +1407,4723 @@ query ($id: Int, $idMal: Int) {
       seen.add(key);
       return true;
     });
+  }
+
+  // src/recognizers/page-context.js
+  var MAX_TITLE_CANDIDATES = 24;
+  var MENTION_PATTERNS = [
+    /《([^》\n]{2,80})》/gu,
+    /(?:番名|番剧名|作品名|动画名)[：:\s]*(?:是|叫|为)?\s*[「“"]([^」”"\n]{2,80})[」”"]/giu,
+    /(?:番名|番剧名|作品名|动画名)[：:\s]*(?:是|叫|为)?\s*([^\s，。！？,；;]{2,50})/giu,
+    /(?:这部|该部|本)(?:番|番剧|动画|作品)(?:就是|是|叫|名为)\s*[「“"]?([^」”"\n，。！？,；;]{2,50})/giu
+  ];
+  var GENERIC_MENTIONS = /* @__PURE__ */ new Set([
+    "动画",
+    "番剧",
+    "本作",
+    "作品",
+    "这部番",
+    "这个番"
+  ]);
+  var SCOUT_HOST_ID = "bangumi-scout-host";
+  var ZERO_WIDTH_PATTERN = /[\u200B-\u200D\u2060\uFEFF]/gu;
+  var REPLY_PREFIX_PATTERN = /^(?:回复\s*@[^\s:：@]{1,40}(?:\s*[:：]|\s+))+/u;
+  var BRACKET_EMOJI_PATTERN = /\[[^\[\]\n]{1,20}\]/gu;
+  var COMMENT_FLUFF_PATTERN = /^(?:打卡|前排|第一|第二|第三|沙发|板凳|地板|来了|来啦|签到|蹲|蹲一个|mark|插眼|好耶|awsl|yyds|nb|6+|233+|w+|哈+|呵+|嘿+|嘻+|草+|笑死|确实|赞|顶|up加油|支持|求更|催更|催更了|占楼|火前留名|留名|到此一游|先赞后看|三连|已三连|一键三连|冲|冲冲冲|泪目|好家伙|离谱|绝了|爱了|爱了爱了|期待|期待期待|完结撒花|撒花)$/iu;
+  var PAGE_TEXT_BOILERPLATE_EXACT = /* @__PURE__ */ new Set([
+    "回复",
+    "点赞",
+    "赞",
+    "踩",
+    "举报",
+    "展开",
+    "收起",
+    "展开更多",
+    "展开更多回复",
+    "查看更多回复",
+    "查看全部",
+    "收起回复",
+    "置顶",
+    "热评",
+    "按热度",
+    "按时间",
+    "最热",
+    "最新",
+    "评论",
+    "全部评论",
+    "UP主觉得很赞",
+    "弹幕",
+    "投币",
+    "收藏",
+    "转发",
+    "分享",
+    "关注",
+    "已关注",
+    "取消关注",
+    "充电",
+    "笔记",
+    "听视频",
+    "稍后再看",
+    "相关推荐",
+    "接下来播放",
+    "自动连播",
+    "弹幕列表",
+    "选集",
+    "正片",
+    "预告",
+    "发一条友善的评论",
+    "发一条友善的弹幕见证当下",
+    "发送",
+    "发布",
+    "登录",
+    "注册",
+    "立即登录",
+    "登录后查看更多评论",
+    "没有更多评论",
+    "到底啦",
+    "加载中",
+    "加载中…",
+    "加载中...",
+    "未经作者授权，禁止转载",
+    "更多",
+    "详情",
+    "简介"
+  ]);
+  var PAGE_TEXT_BOILERPLATE_PATTERNS = [
+    /^共\s*\d+\s*条回复$/u,
+    /^展开\s*\d+\s*条回复$/u,
+    /^回复\s*\d+$/u,
+    /^IP属地[：:].*$/iu,
+    /^刚刚$/u,
+    /^\d+\s*(?:秒|分钟|小时|天|周|个月|年)前$/u,
+    /^\d{2,4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$/u,
+    /^\d{1,2}:\d{2}(?::\d{2})?$/u,
+    /^\d+(?:\.\d+)?\s*[万亿wWkK]?\+?$/u,
+    /^\d+(?:\.\d+)?\s*[万亿]?(?:次?播放|弹幕|点赞|投币|收藏|转发|评论|人正在看|追番|追剧|系列追番)$/u
+  ];
+  var LIGHT_DOM_COMMENT_SELECTORS = [
+    ".reply-item .reply-content",
+    ".comment-item .comment-content",
+    ".bb-comment .con",
+    "#comment .reply-content",
+    "[class*='short-review'] [class*='content']",
+    "[class*='review-item'] [class*='content']",
+    ".commentList .comment",
+    ".reply_content",
+    ".short-content"
+  ];
+  var MAIN_TEXT_CONTAINER_SELECTORS = [
+    "#mirror-vdcon",
+    ".left-container",
+    ".main-container",
+    "main",
+    "article"
+  ];
+  var SKIP_TEXT_TAGS = /* @__PURE__ */ new Set([
+    "SCRIPT",
+    "STYLE",
+    "NOSCRIPT",
+    "TEMPLATE",
+    "SVG",
+    "CANVAS",
+    "IFRAME",
+    "VIDEO",
+    "AUDIO",
+    "NAV",
+    "HEADER",
+    "FOOTER",
+    "ASIDE",
+    "BUTTON",
+    "INPUT",
+    "TEXTAREA",
+    "SELECT",
+    "OPTION",
+    "FORM",
+    "IMG"
+  ]);
+  var BLOCK_LEVEL_TAGS = /* @__PURE__ */ new Set([
+    "ADDRESS",
+    "ARTICLE",
+    "ASIDE",
+    "BLOCKQUOTE",
+    "BR",
+    "DD",
+    "DIV",
+    "DL",
+    "DT",
+    "FIELDSET",
+    "FIGCAPTION",
+    "FIGURE",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "HR",
+    "LI",
+    "MAIN",
+    "OL",
+    "P",
+    "PRE",
+    "SECTION",
+    "TABLE",
+    "TR",
+    "UL",
+    "BILI-COMMENT-RENDERER",
+    "BILI-COMMENT-REPLY-RENDERER",
+    "BILI-COMMENT-THREAD-RENDERER",
+    "BILI-RICH-TEXT"
+  ]);
+  var NOISY_CONTAINER_IDS = /* @__PURE__ */ new Set(["reco_list", "danmukuBox", "biliMainHeader"]);
+  var NOISY_CONTAINER_CLASSES = /* @__PURE__ */ new Set([
+    "right-container",
+    "right-container-inner",
+    "recommend-list-v1",
+    "reco_list",
+    "danmaku-box",
+    "bpx-player-container",
+    "bili-header",
+    "video-toolbar-container",
+    "arc_toolbar_report",
+    "ad-report"
+  ]);
+  var NOISY_CONTAINER_SELECTOR = [
+    ".right-container",
+    ".right-container-inner",
+    ".recommend-list-v1",
+    ".reco_list",
+    "#reco_list",
+    "#danmukuBox",
+    ".danmaku-box",
+    ".bpx-player-container",
+    ".bili-header",
+    "#biliMainHeader",
+    ".video-toolbar-container",
+    ".arc_toolbar_report",
+    ".ad-report",
+    "[class*='recommend']",
+    "[class*='toolbar']"
+  ].join(",");
+  var BILIBILI_COMMENT_ROOT_IDS = /* @__PURE__ */ new Set(["commentapp", "comment-module", "comment"]);
+  function sliceByCodePoints(text, maxChars, options = {}) {
+    const value = String(text ?? "");
+    const limit = Math.max(0, Math.round(Number(maxChars) || 0));
+    if (!value || limit <= 0) {
+      return "";
+    }
+    const chars = [...value];
+    if (chars.length <= limit) {
+      return value;
+    }
+    if (options.ellipsis) {
+      if (limit === 1) {
+        return "…";
+      }
+      return `${chars.slice(0, limit - 1).join("").trimEnd()}…`;
+    }
+    return chars.slice(0, limit).join("");
+  }
+  function getTagName(node) {
+    return typeof node?.tagName === "string" ? node.tagName.toUpperCase() : "";
+  }
+  function getChildList(node) {
+    if (!node) {
+      return [];
+    }
+    if (node.childNodes && node.childNodes.length > 0) {
+      return Array.from(node.childNodes);
+    }
+    if (node.children && node.children.length > 0) {
+      return Array.from(node.children);
+    }
+    return [];
+  }
+  function isHiddenOrScoutNode(node) {
+    if (!node || typeof node !== "object") {
+      return true;
+    }
+    if (node.id === SCOUT_HOST_ID) {
+      return true;
+    }
+    if (node.hidden === true) {
+      return true;
+    }
+    if (typeof node.getAttribute === "function") {
+      const hiddenAttr = node.getAttribute("hidden");
+      if (hiddenAttr !== null && hiddenAttr !== void 0) {
+        return true;
+      }
+      if (node.getAttribute("aria-hidden") === "true") {
+        return true;
+      }
+    }
+    return false;
+  }
+  function isInsideScoutHost(node) {
+    let current = node;
+    let guard = 0;
+    while (current && guard < 120) {
+      if (current.id === SCOUT_HOST_ID) {
+        return true;
+      }
+      current = current.parentElement ?? current.parentNode ?? current.host ?? null;
+      guard += 1;
+    }
+    return false;
+  }
+  function isNoisyContainer(node) {
+    if (!node || node.nodeType !== 1) {
+      return false;
+    }
+    if (typeof node.id === "string" && NOISY_CONTAINER_IDS.has(node.id)) {
+      return true;
+    }
+    const classText = typeof node.className === "string" ? node.className : "";
+    if (classText) {
+      const tokens = classText.split(/\s+/u).filter(Boolean);
+      for (const token of tokens) {
+        const lower = token.toLowerCase();
+        if (NOISY_CONTAINER_CLASSES.has(token) || lower.includes("recommend") || lower.includes("toolbar")) {
+          return true;
+        }
+      }
+    }
+    if (typeof node.matches === "function") {
+      try {
+        return Boolean(node.matches(NOISY_CONTAINER_SELECTOR));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  function dedupeKey(text) {
+    return normalizeTitle(text) || String(text ?? "").toLocaleLowerCase();
+  }
+  function hasSubstantiveChars(text, minCount = 2) {
+    const substantive = String(text ?? "").replace(/[\p{P}\p{S}\p{Z}\d_]+/gu, "");
+    return [...substantive].length >= minCount;
+  }
+  function cleanCommentText(rawText, maxLength = 240) {
+    const collapsed = String(rawText ?? "").replace(ZERO_WIDTH_PATTERN, "").replace(/\s+/gu, " ").trim().replace(REPLY_PREFIX_PATTERN, "").trim();
+    if (!collapsed) {
+      return "";
+    }
+    const withoutEmoji = collapsed.replace(BRACKET_EMOJI_PATTERN, " ").replace(/\s+/gu, " ").trim();
+    if (!withoutEmoji) {
+      return "";
+    }
+    const compactProbe = withoutEmoji.replace(/[!！?？。，,、.~～…]+$/gu, "").trim();
+    if (!compactProbe || COMMENT_FLUFF_PATTERN.test(compactProbe)) {
+      return "";
+    }
+    if (!hasSubstantiveChars(compactProbe, 2)) {
+      return "";
+    }
+    return sliceByCodePoints(collapsed, maxLength, { ellipsis: true });
+  }
+  function isBoilerplatePageLine(line) {
+    if (PAGE_TEXT_BOILERPLATE_EXACT.has(line)) {
+      return true;
+    }
+    for (const pattern of PAGE_TEXT_BOILERPLATE_PATTERNS) {
+      if (pattern.test(line)) {
+        return true;
+      }
+    }
+    return !hasSubstantiveChars(line, 2);
+  }
+  function cleanPageText(rawText, maxChars = 2e3) {
+    const budget = Math.max(0, Math.round(Number(maxChars) || 0));
+    if (budget <= 0) {
+      return "";
+    }
+    const normalized = String(rawText ?? "").replace(/\r\n?/gu, "\n").replace(ZERO_WIDTH_PATTERN, "");
+    const seen = /* @__PURE__ */ new Set();
+    const lines = [];
+    for (const rawLine of normalized.split("\n")) {
+      const line = rawLine.replace(/[ \t\f\v]+/gu, " ").trim();
+      if (!line || isBoilerplatePageLine(line)) {
+        continue;
+      }
+      const key = dedupeKey(line);
+      if (!key || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      lines.push(line);
+    }
+    if (lines.length === 0) {
+      return "";
+    }
+    return sliceByCodePoints(lines.join("\n"), budget, { ellipsis: true });
+  }
+  function extractRichText(element2) {
+    if (!element2 || isHiddenOrScoutNode(element2)) {
+      return "";
+    }
+    const root = element2.shadowRoot?.querySelector?.("#contents") ?? element2.shadowRoot ?? element2;
+    const parts = [];
+    const visited = /* @__PURE__ */ new WeakSet();
+    const walk = (node) => {
+      if (!node || typeof node !== "object") {
+        return;
+      }
+      if (node.nodeType === 3) {
+        if (node.nodeValue) {
+          parts.push(node.nodeValue);
+        }
+        return;
+      }
+      if (visited.has(node)) {
+        return;
+      }
+      visited.add(node);
+      if (node.nodeType === 1) {
+        if (isHiddenOrScoutNode(node)) {
+          return;
+        }
+        const tag = getTagName(node);
+        if (tag === "BR") {
+          parts.push(" ");
+          return;
+        }
+        if (SKIP_TEXT_TAGS.has(tag)) {
+          return;
+        }
+      }
+      if (node.shadowRoot) {
+        walk(node.shadowRoot);
+      }
+      for (const child of getChildList(node)) {
+        walk(child);
+      }
+    };
+    walk(root);
+    if (parts.length === 0 && typeof root.textContent === "string") {
+      return root.textContent;
+    }
+    return parts.join("");
+  }
+  function findDirectBilibiliRichText(renderer, visitedRichTexts) {
+    const queue = [];
+    if (renderer.shadowRoot) {
+      queue.push(renderer.shadowRoot);
+    }
+    queue.push(...getChildList(renderer));
+    const seen = new WeakSet([renderer]);
+    while (queue.length > 0) {
+      const node = queue.shift();
+      if (!node || typeof node !== "object" || seen.has(node)) {
+        continue;
+      }
+      seen.add(node);
+      if (node.nodeType === 1) {
+        if (isHiddenOrScoutNode(node)) {
+          continue;
+        }
+        const tag = getTagName(node);
+        if (tag === "BILI-COMMENT-REPLIES-RENDERER" || tag === "BILI-COMMENT-REPLY-RENDERER" || tag === "BILI-COMMENT-RENDERER") {
+          continue;
+        }
+        if (tag === "BILI-RICH-TEXT" && !visitedRichTexts.has(node)) {
+          visitedRichTexts.add(node);
+          return node;
+        }
+        if (SKIP_TEXT_TAGS.has(tag)) {
+          continue;
+        }
+      }
+      if (node.shadowRoot) {
+        queue.push(node.shadowRoot);
+      }
+      for (const child of getChildList(node)) {
+        queue.push(child);
+      }
+    }
+    return null;
+  }
+  function isBilibiliCommentRoot(node) {
+    if (!node || node.nodeType !== 1) {
+      return false;
+    }
+    return getTagName(node) === "BILI-COMMENTS" || BILIBILI_COMMENT_ROOT_IDS.has(node.id);
+  }
+  function collectBilibiliShadowComments(root = typeof document !== "undefined" ? document : null, limit = 40) {
+    const cap = Math.max(0, Math.round(Number(limit) || 0));
+    if (!root || cap <= 0 || isInsideScoutHost(root)) {
+      return [];
+    }
+    const containers = [];
+    const seenContainers = /* @__PURE__ */ new WeakSet();
+    const findVisited = /* @__PURE__ */ new WeakSet();
+    const pushContainer = (node) => {
+      if (!node || typeof node !== "object" || seenContainers.has(node) || isHiddenOrScoutNode(node)) {
+        return;
+      }
+      seenContainers.add(node);
+      containers.push(node);
+    };
+    const locateContainers = (node) => {
+      if (!node || typeof node !== "object" || findVisited.has(node)) {
+        return;
+      }
+      findVisited.add(node);
+      if (node.nodeType === 1) {
+        if (isHiddenOrScoutNode(node) || SKIP_TEXT_TAGS.has(getTagName(node))) {
+          return;
+        }
+        if (isBilibiliCommentRoot(node)) {
+          pushContainer(node);
+          return;
+        }
+      }
+      if (node.shadowRoot) {
+        locateContainers(node.shadowRoot);
+      }
+      for (const child of getChildList(node)) {
+        locateContainers(child);
+      }
+    };
+    if (isBilibiliCommentRoot(root)) {
+      pushContainer(root);
+    } else {
+      if (typeof root.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll("bili-comments, #commentapp, #comment-module, #comment")) {
+          if (!isInsideScoutHost(el)) {
+            pushContainer(el);
+          }
+        }
+      }
+      if (containers.length === 0) {
+        locateContainers(root);
+      }
+    }
+    if (containers.length === 0) {
+      return [];
+    }
+    const primary = [];
+    const replies = [];
+    const visited = /* @__PURE__ */ new WeakSet();
+    const visitedRichTexts = /* @__PURE__ */ new WeakSet();
+    const maxRawCollect = cap * 3;
+    const walk = (node, inReply) => {
+      if (!node || typeof node !== "object" || visited.has(node)) {
+        return;
+      }
+      if (primary.length >= cap && replies.length >= cap) {
+        return;
+      }
+      if (primary.length + replies.length >= maxRawCollect) {
+        return;
+      }
+      visited.add(node);
+      let nextInReply = inReply;
+      if (node.nodeType === 1) {
+        if (isHiddenOrScoutNode(node) || SKIP_TEXT_TAGS.has(getTagName(node))) {
+          return;
+        }
+        const tag = getTagName(node);
+        if (tag === "BILI-COMMENT-REPLY-RENDERER" || tag === "BILI-COMMENT-REPLIES-RENDERER") {
+          nextInReply = true;
+        }
+        if (tag === "BILI-COMMENT-RENDERER" || tag === "BILI-COMMENT-REPLY-RENDERER") {
+          const richText = findDirectBilibiliRichText(node, visitedRichTexts);
+          if (richText) {
+            const cleaned = cleanCommentText(extractRichText(richText), 240);
+            if (cleaned) {
+              if (nextInReply) {
+                if ([...cleaned].length >= 6) {
+                  replies.push(cleaned);
+                }
+              } else {
+                primary.push(cleaned);
+              }
+            }
+          }
+        }
+      }
+      if (node.shadowRoot) {
+        walk(node.shadowRoot, nextInReply);
+      }
+      for (const child of getChildList(node)) {
+        walk(child, nextInReply);
+      }
+    };
+    for (const container of containers) {
+      walk(container, false);
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const output = [];
+    for (const entry of [...primary, ...replies]) {
+      const key = dedupeKey(entry);
+      if (!key || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      output.push(entry);
+      if (output.length >= cap) {
+        break;
+      }
+    }
+    return output;
+  }
+  function collectLightDomComments(root, limit) {
+    if (!root || typeof root.querySelectorAll !== "function" || limit <= 0) {
+      return [];
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const output = [];
+    for (const element2 of root.querySelectorAll(LIGHT_DOM_COMMENT_SELECTORS.join(","))) {
+      if (isInsideScoutHost(element2) || isHiddenOrScoutNode(element2)) {
+        continue;
+      }
+      const cleaned = cleanCommentText(textOf(element2), 240);
+      const key = dedupeKey(cleaned);
+      if (!cleaned || !key || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      output.push(cleaned);
+      if (output.length >= limit) {
+        break;
+      }
+    }
+    return output;
+  }
+  function collectLivePageComments({
+    root = typeof document !== "undefined" ? document : null,
+    limit = 40
+  } = {}) {
+    const cap = Math.max(0, Math.round(Number(limit) || 0));
+    if (!root || cap <= 0) {
+      return [];
+    }
+    const merged = [
+      ...collectBilibiliShadowComments(root, cap),
+      ...collectLightDomComments(root, cap)
+    ];
+    const seen = /* @__PURE__ */ new Set();
+    const output = [];
+    for (const comment of merged) {
+      const key = dedupeKey(comment);
+      if (!comment || !key || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      output.push(comment);
+      if (output.length >= cap) {
+        break;
+      }
+    }
+    return output;
+  }
+  function resolveMainTextRoot(explicitRoot) {
+    if (explicitRoot) {
+      return explicitRoot;
+    }
+    if (typeof document === "undefined") {
+      return null;
+    }
+    for (const selector of MAIN_TEXT_CONTAINER_SELECTORS) {
+      const matched = document.querySelector(selector);
+      if (matched && !isInsideScoutHost(matched)) {
+        return matched;
+      }
+    }
+    return document.body ?? null;
+  }
+  function collectCleanedPageText(maxChars = 2e3, root = null) {
+    const budget = Math.max(0, Math.round(Number(maxChars) || 0));
+    if (budget <= 0) {
+      return "";
+    }
+    const target = resolveMainTextRoot(root);
+    if (!target || isInsideScoutHost(target)) {
+      return "";
+    }
+    const rawLimit = Math.max(budget * 3, 1800);
+    const chunks = [];
+    let rawLength = 0;
+    const visited = /* @__PURE__ */ new WeakSet();
+    const pushChunk = (value) => {
+      if (!value || rawLength >= rawLimit) {
+        return;
+      }
+      chunks.push(value);
+      rawLength += value.length;
+    };
+    const walk = (node) => {
+      if (!node || typeof node !== "object" || rawLength >= rawLimit) {
+        return;
+      }
+      if (node.nodeType === 3) {
+        pushChunk(node.nodeValue ?? "");
+        return;
+      }
+      if (visited.has(node)) {
+        return;
+      }
+      visited.add(node);
+      let isBlock = false;
+      if (node.nodeType === 1) {
+        if (isHiddenOrScoutNode(node) || isNoisyContainer(node)) {
+          return;
+        }
+        const tag = getTagName(node);
+        if (tag === "BR") {
+          pushChunk("\n");
+          return;
+        }
+        if (SKIP_TEXT_TAGS.has(tag)) {
+          return;
+        }
+        isBlock = BLOCK_LEVEL_TAGS.has(tag);
+        if (isBlock) {
+          pushChunk("\n");
+        }
+      }
+      if (node.shadowRoot) {
+        walk(node.shadowRoot);
+      }
+      for (const child of getChildList(node)) {
+        walk(child);
+        if (rawLength >= rawLimit) {
+          break;
+        }
+      }
+      if (isBlock) {
+        pushChunk("\n");
+      }
+    };
+    walk(target);
+    return cleanPageText(chunks.join(""), budget);
+  }
+  function textOf(element2) {
+    return element2?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+  }
+  function metaContent(...selectors) {
+    for (const selector of selectors) {
+      const element2 = document.querySelector(selector);
+      const content = element2?.getAttribute("content")?.trim();
+      if (content) {
+        return content;
+      }
+    }
+    return "";
+  }
+  function collectJsonLdValues() {
+    const titles = [];
+    const names = /* @__PURE__ */ new Set();
+    for (const script of document.querySelectorAll(
+      'script[type="application/ld+json"]'
+    )) {
+      try {
+        const parsed = JSON.parse(script.textContent ?? "");
+        const queue = Array.isArray(parsed) ? [...parsed] : Array.isArray(parsed?.["@graph"]) ? [...parsed["@graph"]] : [parsed];
+        for (const node of queue) {
+          if (!node || typeof node !== "object") {
+            continue;
+          }
+          const types = Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]];
+          if (!types.some(
+            (type) => /^(?:TVSeries|TVSeason|CreativeWork|Movie|VideoObject)$/u.test(
+              String(type ?? "")
+            )
+          )) {
+            continue;
+          }
+          for (const value of [
+            node.name,
+            node.alternateName,
+            ...Array.isArray(node.alternateName) ? node.alternateName : []
+          ]) {
+            if (typeof value === "string") {
+              const cleaned = cleanDisplayTitle(value);
+              if (cleaned && !names.has(cleaned)) {
+                names.add(cleaned);
+                titles.push(cleaned);
+              }
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    return titles.slice(0, 8);
+  }
+  function collectHeadingTitles() {
+    return [...document.querySelectorAll("h1")].map((element2) => cleanDisplayTitle(textOf(element2))).filter(Boolean).slice(0, 4);
+  }
+  function collectSiteTitleSelectors() {
+    const selectors = [
+      ".media-title",
+      ".bangumi-title",
+      "[class*='media-title']",
+      "[class*='bangumi-title']",
+      "[class*='season-title']"
+    ];
+    return [...new Set(selectors)].flatMap((selector) => [...document.querySelectorAll(selector)]).map((element2) => cleanDisplayTitle(textOf(element2))).filter(Boolean).slice(0, 8);
+  }
+  function collectBreadcrumbText() {
+    const element2 = document.querySelector("[class*='breadcrumb']") ?? document.querySelector("nav[aria-label*='breadcrumb' i]");
+    return textOf(element2).slice(0, 300);
+  }
+  function collectPageExcerpt(maxChars) {
+    const main = document.querySelector("main") ?? document.querySelector("article") ?? document.body;
+    return textOf(main).slice(0, maxChars);
+  }
+  function collectTextBlocks(selectors, options = {}) {
+    const minLength = options.minLength ?? 4;
+    const maxLength = options.maxLength ?? 800;
+    const limit = options.limit ?? 20;
+    const seen = /* @__PURE__ */ new Set();
+    const blocks = [];
+    for (const element2 of document.querySelectorAll(selectors.join(","))) {
+      const text = textOf(element2).slice(0, maxLength);
+      const key = normalizeTitle(text);
+      if (text.length < minLength || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      blocks.push(text);
+      if (blocks.length >= limit) {
+        break;
+      }
+    }
+    return blocks;
+  }
+  function collectDocumentDescription() {
+    return metaContent(
+      'meta[name="description"]',
+      'meta[property="og:description"]',
+      'meta[name="twitter:description"]',
+      '[itemprop="description"]'
+    );
+  }
+  function collectSummary() {
+    const siteSummary = collectTextBlocks(
+      [
+        "#v_desc",
+        ".desc-info-text",
+        ".basic-desc-info",
+        ".video-desc",
+        ".media-summary",
+        ".bangumi-summary",
+        ".summary-content",
+        "[class*='media-intro']",
+        "[class*='bangumi-intro']"
+      ],
+      { minLength: 8, maxLength: 1600, limit: 4 }
+    );
+    const description = collectDocumentDescription();
+    return [...new Set([...siteSummary, description].filter(Boolean))].join("\n").slice(0, 2400);
+  }
+  function collectComments() {
+    return collectLivePageComments({ limit: 24 });
+  }
+  function extractTitleMentions(texts) {
+    const seen = /* @__PURE__ */ new Set();
+    const mentions = [];
+    for (const text of texts ?? []) {
+      const value = String(text ?? "");
+      for (const pattern of MENTION_PATTERNS) {
+        pattern.lastIndex = 0;
+        for (const match of value.matchAll(pattern)) {
+          const title = cleanDisplayTitle(match[1]).replace(
+            /^[《「“"']+|[》」”"']+$/gu,
+            ""
+          );
+          const key = normalizeTitle(title);
+          if (title.length < 2 || title.length > 80 || key.length < 2 || GENERIC_MENTIONS.has(title) || seen.has(key)) {
+            continue;
+          }
+          seen.add(key);
+          mentions.push(title);
+        }
+      }
+    }
+    return mentions.slice(0, 16);
+  }
+  function isBilibiliHost(hostname) {
+    const host = String(hostname ?? "").toLocaleLowerCase();
+    return host === "bilibili.com" || host.endsWith(".bilibili.com");
+  }
+  function numericId(value) {
+    const id = String(value ?? "").trim();
+    return /^\d+$/u.test(id) ? id : null;
+  }
+  function cookieUserId(cookie) {
+    return String(cookie ?? "").match(/(?:^|;\s*)DedeUserID=(\d+)(?:;|$)/u)?.[1] ?? null;
+  }
+  function stateUserId(state) {
+    return [
+      state?.mid,
+      state?.user?.mid,
+      state?.userInfo?.mid,
+      state?.profile?.mid,
+      state?.space?.mid
+    ].map(numericId).find(Boolean) ?? null;
+  }
+  function extractBilibiliFollowUid(input, options = {}) {
+    let url;
+    try {
+      url = new URL(
+        typeof input === "string" ? input : String(input?.url ?? globalThis.location?.href ?? ""),
+        "https://www.bilibili.com"
+      );
+    } catch {
+      return null;
+    }
+    if (!isBilibiliHost(url.hostname)) {
+      return null;
+    }
+    const pathUid = url.pathname.match(/^\/(\d+)\/bangumi(?:\/|$)/u)?.[1];
+    if (pathUid) {
+      return pathUid;
+    }
+    if (!/^\/bangumi\/mine\/(?:follow|bangumi)(?:\/|$)/u.test(url.pathname)) {
+      return null;
+    }
+    return cookieUserId(
+      options.cookie ?? (typeof document === "undefined" ? "" : document.cookie)
+    ) ?? stateUserId(
+      options.initialState ?? (typeof globalThis === "undefined" ? null : globalThis.__INITIAL_STATE__)
+    );
+  }
+  function detectPageKind(url) {
+    if (isBilibiliHost(url.hostname)) {
+      if (/^\/(?:\d+\/bangumi|bangumi\/mine\/(?:follow|bangumi))(?:\/|$)/iu.test(
+        url.pathname
+      )) {
+        return "bilibili-follow";
+      }
+      if (/\/bangumi\/media\/md\d+/iu.test(url.pathname)) {
+        return "bilibili-media";
+      }
+      if (/\/bangumi\/play\/(?:ep|ss)\d+/iu.test(url.pathname)) {
+        return "bilibili-play";
+      }
+    }
+    return "generic";
+  }
+  function createPageContext(options = {}) {
+    const url = new URL(location.href);
+    const maxExcerptChars = options.maxExcerptChars ?? 6e3;
+    const summary = collectSummary();
+    const comments = collectComments();
+    const summaryMentions = extractTitleMentions([summary]);
+    const commentMentions = extractTitleMentions(comments);
+    return {
+      url: location.href,
+      host: url.hostname,
+      path: url.pathname,
+      pageKind: detectPageKind(url),
+      documentTitle: cleanDisplayTitle(document.title),
+      openGraphTitle: cleanDisplayTitle(
+        metaContent(
+          'meta[property="og:title"]',
+          'meta[name="twitter:title"]',
+          "title"
+        )
+      ),
+      headings: collectHeadingTitles(),
+      siteTitles: collectSiteTitleSelectors(),
+      jsonLdTitles: collectJsonLdValues(),
+      breadcrumb: collectBreadcrumbText(),
+      excerpt: collectPageExcerpt(maxExcerptChars),
+      summary,
+      comments,
+      summaryMentions,
+      commentMentions,
+      titleMentions: [.../* @__PURE__ */ new Set([...summaryMentions, ...commentMentions])],
+      bilibiliIds: extractBilibiliIds(location.href),
+      bilibiliFollowUid: extractBilibiliFollowUid(location.href)
+    };
+  }
+  function extractTitleCandidates(context) {
+    const sources = [
+      {
+        titles: context.jsonLdTitles,
+        source: "regex:json-ld",
+        confidence: 0.97
+      },
+      {
+        titles: context.siteTitles,
+        source: "regex:site-title",
+        confidence: 0.93
+      },
+      {
+        titles: [context.openGraphTitle],
+        source: "regex:open-graph",
+        confidence: 0.86
+      },
+      {
+        titles: context.headings,
+        source: "regex:heading",
+        confidence: 0.82
+      },
+      {
+        titles: [context.documentTitle],
+        source: "regex:document-title",
+        confidence: 0.74
+      },
+      {
+        titles: context.summaryMentions,
+        source: "regex:summary-mention",
+        confidence: 0.7
+      },
+      {
+        titles: context.commentMentions,
+        source: "regex:comment-mention",
+        confidence: 0.6
+      },
+      {
+        titles: [...new Set(context.titleMentions)].filter(
+          (title) => !context.summaryMentions.includes(title) && !context.commentMentions.includes(title)
+        ),
+        source: "regex:page-mention",
+        confidence: 0.64
+      },
+      {
+        titles: [context.breadcrumb],
+        source: "regex:breadcrumb",
+        confidence: 0.58
+      },
+      {
+        titles: context.siteTitles.length ? [] : context.headings.length ? [] : [context.documentTitle],
+        source: "regex:fallback",
+        confidence: 0.5
+      }
+    ];
+    const candidates = [];
+    for (const source of sources) {
+      for (const rawTitle of source.titles) {
+        extractTitleVariants(rawTitle).forEach((title, variantIndex) => {
+          candidates.push({
+            title,
+            source: source.source,
+            rawTitle,
+            confidence: Math.max(0.35, source.confidence - variantIndex * 0.07)
+          });
+        });
+      }
+    }
+    return uniqueByTitle(candidates).sort((left, right) => right.confidence - left.confidence).slice(0, MAX_TITLE_CANDIDATES);
+  }
+  function collectBilibiliCards(limit = 100) {
+    const cards = /* @__PURE__ */ new Map();
+    const links = document.querySelectorAll(
+      'a[href*="/bangumi/media/md"], a[href*="bangumi/media/md"]'
+    );
+    for (const link of links) {
+      const match = link.getAttribute("href")?.match(/\/bangumi\/media\/md(\d+)/iu);
+      const mediaId = match?.[1];
+      if (!mediaId) {
+        continue;
+      }
+      const container = link.closest(
+        "li, article, [class*='card'], [class*='item'], [class*='cover']"
+      );
+      const titleNode = container?.querySelector(
+        "h1, h2, h3, h4, [class*='title'], [title]"
+      );
+      const imageAlt = container?.querySelector("img[alt]")?.getAttribute("alt");
+      const image = container?.querySelector("img");
+      const title = cleanDisplayTitle(
+        textOf(titleNode) || link.getAttribute("title") || imageAlt || textOf(link)
+      ) || `Bilibili media ${mediaId}`;
+      const existing = cards.get(mediaId);
+      if (!existing || existing.title.startsWith("Bilibili media")) {
+        cards.set(mediaId, {
+          mediaId,
+          title,
+          coverUrl: image?.currentSrc || image?.getAttribute("src") || image?.getAttribute("data-src") || null,
+          source: "bilibili-dom"
+        });
+      }
+      if (cards.size >= limit) {
+        break;
+      }
+    }
+    return [...cards.values()];
+  }
+
+  // src/core/watching.js
+  var WATCH_MODES = {
+    ARCHIVED: "archived",
+    WATCHING: "watching"
+  };
+  var MAX_WATCHED_EPISODE = 9999;
+  var EPISODE_PAGE_SIZE = 24;
+  var WATCHING_SHELF_PAGE_SIZE = 5;
+  var WATCHING_SHELF_FILTERS = Object.freeze({
+    ALL: "all",
+    WATCHING: "watching",
+    PLAN: "plan"
+  });
+  var DAY_MS = 24 * 60 * 60 * 1e3;
+  var RECENT_AIRING_WINDOW_DAYS = 140;
+  var ACTIVE_BROADCAST_WINDOW_DAYS = 400;
+  var UPCOMING_WINDOW_DAYS = 60;
+  function cleanString(value) {
+    return String(value ?? "").trim();
+  }
+  function parseDateMs(value) {
+    const text = cleanString(value);
+    if (!text) {
+      return null;
+    }
+    const timestamp2 = Date.parse(text);
+    return Number.isFinite(timestamp2) ? timestamp2 : null;
+  }
+  function normalizeWatchMode(value, fallback = null) {
+    return value === WATCH_MODES.WATCHING || value === WATCH_MODES.ARCHIVED ? value : fallback;
+  }
+  function isActiveRecord(record) {
+    return Boolean(record && !cleanString(record.deletedAt));
+  }
+  function hasNumericRating(record) {
+    const rating = record?.rating;
+    if (rating === null || rating === void 0 || cleanString(rating) === "") {
+      return false;
+    }
+    const numeric = Number(rating);
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 10;
+  }
+  function sanitizeWatchedEpisode(value, fallback = null) {
+    if (value === null || value === void 0 || cleanString(value) === "") {
+      return fallback;
+    }
+    const numeric = Number(value);
+    if (!Number.isInteger(numeric) || numeric < 0 || numeric > MAX_WATCHED_EPISODE) {
+      return fallback;
+    }
+    return numeric;
+  }
+  function sanitizeTotalEpisodes(value) {
+    if (value === null || value === void 0 || cleanString(value) === "") {
+      return null;
+    }
+    const numeric = Number(value);
+    if (!Number.isInteger(numeric) || numeric < 1 || numeric > MAX_WATCHED_EPISODE) {
+      return null;
+    }
+    return numeric;
+  }
+  function extractItemTotalEpisodes(item) {
+    if (!item || typeof item !== "object") {
+      return null;
+    }
+    return sanitizeTotalEpisodes(item.totalEpisodes) ?? sanitizeTotalEpisodes(item.total_episodes) ?? sanitizeTotalEpisodes(item.eps) ?? sanitizeTotalEpisodes(item.episodes);
+  }
+  function parseWatchedEpisodeInput(value) {
+    if (value === null || value === void 0 || cleanString(value) === "") {
+      return null;
+    }
+    const raw = cleanString(value);
+    if (!/^\d+$/u.test(raw)) {
+      throw new Error(`追番集数必须是 0 到 ${MAX_WATCHED_EPISODE} 的整数`);
+    }
+    const numeric = Number.parseInt(raw, 10);
+    if (!Number.isInteger(numeric) || numeric < 0 || numeric > MAX_WATCHED_EPISODE) {
+      throw new Error(`追番集数必须是 0 到 ${MAX_WATCHED_EPISODE} 的整数`);
+    }
+    return numeric;
+  }
+  function formatWatchedEpisode(value) {
+    const episode = sanitizeWatchedEpisode(value);
+    if (episode === null) {
+      return "未记录";
+    }
+    if (episode === 0) {
+      return "待看";
+    }
+    return `第 ${episode} 集`;
+  }
+  function formatWatchedEpisodeProgress(value, totalEpisodes = null) {
+    const episode = sanitizeWatchedEpisode(value);
+    const total = sanitizeTotalEpisodes(totalEpisodes);
+    if (episode === null) {
+      return total ? `未记录 / 共 ${total} 集` : "未记录";
+    }
+    if (episode === 0) {
+      return total ? `待看 · 共 ${total} 集` : "待看";
+    }
+    return total ? `第 ${episode} / ${total} 集` : `第 ${episode} 集`;
+  }
+  function resolveLatestWatchableEpisode({
+    airedEpisodes = null,
+    totalEpisodes = null,
+    isCompleted = false,
+    isEnded = false
+  } = {}) {
+    const aired = sanitizeWatchedEpisode(airedEpisodes, null);
+    const total = sanitizeTotalEpisodes(totalEpisodes);
+    const finished = Boolean(isCompleted || isEnded);
+    if (aired !== null && aired > 0) {
+      return {
+        episode: aired,
+        status: finished || total !== null && aired >= total ? "completed" : "aired"
+      };
+    }
+    if (aired === 0 && !finished) {
+      return { episode: null, status: "unreleased" };
+    }
+    if (finished && total !== null) {
+      return { episode: total, status: "completed" };
+    }
+    return { episode: null, status: "unknown" };
+  }
+  function episodePageForValue(episode, pageSize = EPISODE_PAGE_SIZE) {
+    const size = Math.max(
+      1,
+      Math.min(100, Math.trunc(Number(pageSize) || EPISODE_PAGE_SIZE))
+    );
+    const value = sanitizeWatchedEpisode(episode, null);
+    if (value === null || value <= 0) {
+      return 0;
+    }
+    return Math.floor((value - 1) / size);
+  }
+  function buildEpisodePageModel({
+    totalEpisodes = null,
+    selectedEpisode = null,
+    page = 0,
+    pageSize = EPISODE_PAGE_SIZE
+  } = {}) {
+    const size = Math.max(
+      1,
+      Math.min(100, Math.trunc(Number(pageSize) || EPISODE_PAGE_SIZE))
+    );
+    const knownTotal = sanitizeTotalEpisodes(totalEpisodes);
+    const selected = sanitizeWatchedEpisode(selectedEpisode, null);
+    const maxEpisode = knownTotal !== null ? Math.min(MAX_WATCHED_EPISODE, Math.max(knownTotal, selected ?? 0)) : MAX_WATCHED_EPISODE;
+    const totalPages = Math.max(1, Math.ceil(maxEpisode / size));
+    const requestedPage = Math.trunc(Number(page) || 0);
+    const currentPage = Math.max(0, Math.min(totalPages - 1, requestedPage));
+    const start = currentPage * size + 1;
+    const end = Math.min(maxEpisode, start + size - 1);
+    const episodes = [];
+    for (let number = start; number <= end; number += 1) {
+      episodes.push(number);
+    }
+    const showPagination = knownTotal === null || totalPages > 1;
+    const visiblePageCount = knownTotal !== null ? totalPages : Math.min(totalPages, Math.max(currentPage + 5, 8));
+    const ranges = [];
+    if (showPagination) {
+      for (let index = 0; index < visiblePageCount; index += 1) {
+        const rangeStart = index * size + 1;
+        const rangeEnd = Math.min(maxEpisode, rangeStart + size - 1);
+        ranges.push({
+          page: index,
+          start: rangeStart,
+          end: rangeEnd,
+          label: `${rangeStart}-${rangeEnd}`
+        });
+      }
+    }
+    return {
+      knownTotal,
+      maxEpisode,
+      pageSize: size,
+      currentPage,
+      totalPages,
+      start,
+      end,
+      episodes,
+      showPagination,
+      hasPrev: currentPage > 0,
+      hasNext: currentPage < totalPages - 1,
+      ranges
+    };
+  }
+  function inferWatchMode(item, options = {}) {
+    if (!item || typeof item !== "object") {
+      return {
+        mode: WATCH_MODES.ARCHIVED,
+        reason: "默认按追完归档处理"
+      };
+    }
+    const nowDate = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now());
+    const nowMs = Number.isFinite(nowDate.getTime()) ? nowDate.getTime() : Date.now();
+    const type = cleanString(item.type).toLocaleLowerCase();
+    const beginMs = parseDateMs(item.begin ?? item.season?.begin);
+    const endMs = parseDateMs(item.end ?? item.season?.end);
+    const hasBroadcast = Boolean(cleanString(item.broadcast));
+    if (type === "movie") {
+      if (beginMs !== null && beginMs > nowMs && (beginMs - nowMs) / DAY_MS <= UPCOMING_WINDOW_DAYS) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "即将上映新片"
+        };
+      }
+      return {
+        mode: WATCH_MODES.ARCHIVED,
+        reason: "剧场版默认按归档处理"
+      };
+    }
+    if (endMs !== null) {
+      if (endMs < nowMs) {
+        return {
+          mode: WATCH_MODES.ARCHIVED,
+          reason: "索引显示已完结"
+        };
+      }
+      if (beginMs === null || beginMs <= nowMs) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "索引显示正在连载"
+        };
+      }
+      if ((beginMs - nowMs) / DAY_MS <= UPCOMING_WINDOW_DAYS) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "即将开播新番"
+        };
+      }
+      return {
+        mode: WATCH_MODES.ARCHIVED,
+        reason: "尚未进入当季开播窗口"
+      };
+    }
+    if (beginMs !== null) {
+      const ageDays = (nowMs - beginMs) / DAY_MS;
+      if (ageDays < 0 && Math.abs(ageDays) <= UPCOMING_WINDOW_DAYS) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "即将开播新番"
+        };
+      }
+      if (ageDays >= 0 && ageDays <= RECENT_AIRING_WINDOW_DAYS) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "近期开播新番"
+        };
+      }
+      if (hasBroadcast && ageDays > RECENT_AIRING_WINDOW_DAYS && ageDays <= ACTIVE_BROADCAST_WINDOW_DAYS) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "索引显示近期连载中"
+        };
+      }
+      return {
+        mode: WATCH_MODES.ARCHIVED,
+        reason: "非近期新番，默认归档"
+      };
+    }
+    const year = Number(item.year ?? item.season?.year);
+    if (Number.isInteger(year) && year >= 1900 && year <= 2200) {
+      const currentYear = new Date(nowMs).getUTCFullYear();
+      if (year >= currentYear) {
+        return {
+          mode: WATCH_MODES.WATCHING,
+          reason: "当年作品，默认在追"
+        };
+      }
+      return {
+        mode: WATCH_MODES.ARCHIVED,
+        reason: "往年作品，默认归档"
+      };
+    }
+    return {
+      mode: WATCH_MODES.ARCHIVED,
+      reason: "缺少开播日期，默认归档"
+    };
+  }
+  function isDraftAlreadyArchived(draft, storedRecord = null) {
+    if (!draft || typeof draft !== "object") {
+      return false;
+    }
+    if (normalizeWatchMode(draft.remoteSource, null) === WATCH_MODES.ARCHIVED) {
+      return true;
+    }
+    if (storedRecord && typeof storedRecord === "object" && storedRecord.syncedFromRemote === true && normalizeWatchMode(storedRecord.remoteSource, null) === WATCH_MODES.ARCHIVED) {
+      return true;
+    }
+    return false;
+  }
+  function isInitialOpenDraft(draft, storedRecord = null) {
+    if (!draft || typeof draft !== "object") {
+      return false;
+    }
+    if (isDraftAlreadyArchived(draft, storedRecord)) {
+      return false;
+    }
+    const isWatchingDraft = normalizeWatchMode(draft.mode, null) === WATCH_MODES.WATCHING || normalizeWatchMode(draft.remoteSource, null) === WATCH_MODES.WATCHING || normalizeWatchMode(storedRecord?.mode, null) === WATCH_MODES.WATCHING || normalizeWatchMode(storedRecord?.remoteSource, null) === WATCH_MODES.WATCHING;
+    if (isWatchingDraft) {
+      return true;
+    }
+    if (storedRecord && typeof storedRecord === "object") {
+      return storedRecord.syncedFromRemote !== true;
+    }
+    return draft.syncedFromRemote !== true;
+  }
+  function filterWatchingShelfRecords(records, filter = WATCHING_SHELF_FILTERS.ALL) {
+    if (!Array.isArray(records) || records.length === 0) {
+      return [];
+    }
+    if (filter === WATCHING_SHELF_FILTERS.PLAN) {
+      return records.filter((record) => record?.watchedEpisode === 0);
+    }
+    if (filter === WATCHING_SHELF_FILTERS.WATCHING) {
+      return records.filter((record) => record?.watchedEpisode !== 0);
+    }
+    return records;
+  }
+  function buildCompactPageTokens(currentPage, totalPages) {
+    if (totalPages <= 5) {
+      return Array.from({ length: totalPages }, (_, index) => index);
+    }
+    const tokens = [0];
+    let windowStart = Math.max(1, currentPage - 1);
+    let windowEnd = Math.min(totalPages - 2, currentPage + 1);
+    if (currentPage <= 2) {
+      windowStart = 1;
+      windowEnd = 3;
+    } else if (currentPage >= totalPages - 3) {
+      windowStart = totalPages - 4;
+      windowEnd = totalPages - 2;
+    }
+    if (windowStart > 1) {
+      tokens.push("ellipsis");
+    }
+    for (let pageIndex = windowStart; pageIndex <= windowEnd; pageIndex += 1) {
+      tokens.push(pageIndex);
+    }
+    if (windowEnd < totalPages - 2) {
+      tokens.push("ellipsis");
+    }
+    tokens.push(totalPages - 1);
+    return tokens;
+  }
+  function buildWatchingShelfPageModel(records, { page = 0, pageSize = WATCHING_SHELF_PAGE_SIZE } = {}) {
+    const list = Array.isArray(records) ? records : [];
+    const size = Math.max(
+      1,
+      Math.min(50, Math.trunc(Number(pageSize) || WATCHING_SHELF_PAGE_SIZE))
+    );
+    const totalItems = list.length;
+    const totalPages = Math.max(1, Math.ceil(totalItems / size));
+    const requestedPage = Math.trunc(Number(page) || 0);
+    const currentPage = Math.max(0, Math.min(totalPages - 1, requestedPage));
+    const offset = currentPage * size;
+    const items = list.slice(offset, offset + size);
+    const start = totalItems === 0 ? 0 : offset + 1;
+    const end = totalItems === 0 ? 0 : offset + items.length;
+    return {
+      items,
+      totalItems,
+      pageSize: size,
+      currentPage,
+      totalPages,
+      start,
+      end,
+      showPagination: totalPages > 1,
+      hasPrev: currentPage > 0,
+      hasNext: currentPage < totalPages - 1,
+      pageTokens: totalPages > 1 ? buildCompactPageTokens(currentPage, totalPages) : []
+    };
+  }
+  function normalizeWatchingShelfRecords(records) {
+    if (!Array.isArray(records)) {
+      return [];
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const normalized = [];
+    for (const record of records) {
+      if (!isActiveRecord(record)) {
+        continue;
+      }
+      const id = cleanString(record.id);
+      const matchedTitle = cleanString(record?.match?.matchedTitle);
+      const title = cleanString(record.title) || matchedTitle;
+      if (!id || !title || seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      const ext = record.externalIds && typeof record.externalIds === "object" ? record.externalIds : {};
+      const externalIds = {};
+      for (const key of ["bangumi", "bilibiliSeason", "bilibiliMedia", "anilist", "mal"]) {
+        const value = cleanString(ext[key]);
+        if (value) {
+          externalIds[key] = value;
+        }
+      }
+      const rating = hasNumericRating(record) ? Math.round(Number(record.rating) * 10) / 10 : null;
+      const season = record.season && typeof record.season === "object" ? {
+        ...cleanString(record.season.key) ? { key: cleanString(record.season.key) } : {},
+        ...cleanString(record.season.label) ? { label: cleanString(record.season.label) } : {},
+        ...cleanString(record.season.begin) ? { begin: cleanString(record.season.begin) } : {},
+        ...cleanString(record.season.end) ? { end: cleanString(record.season.end) } : {},
+        ...Number.isInteger(Number(record.season.year)) ? { year: Number(record.season.year) } : {}
+      } : null;
+      normalized.push({
+        id,
+        title,
+        matchedTitle: matchedTitle || null,
+        watchedEpisode: sanitizeWatchedEpisode(record.watchedEpisode, null),
+        rating,
+        review: String(record.review ?? "").slice(0, 2e4),
+        coverUrl: cleanString(record.coverUrl) || null,
+        externalIds,
+        season: season && Object.keys(season).length ? season : null,
+        updatedAt: cleanString(record.updatedAt || record.createdAt)
+      });
+    }
+    normalized.sort(
+      (left, right) => (parseDateMs(right.updatedAt) ?? 0) - (parseDateMs(left.updatedAt) ?? 0)
+    );
+    return normalized;
+  }
+  function resolveWatchingRepoConfig(config) {
+    if (!config || typeof config !== "object" || !config.enabled) {
+      return null;
+    }
+    const fullName = cleanString(config.urls?.fullName);
+    const contentsUrl = cleanString(config.urls?.contentsUrl);
+    if (!fullName || !contentsUrl) {
+      return null;
+    }
+    const branch = cleanString(config.branch) || "main";
+    return {
+      config,
+      repoKey: `${fullName}@${branch}`
+    };
+  }
+  function normalizeComparableRating(value) {
+    if (value === null || value === void 0 || String(value).trim() === "") {
+      return null;
+    }
+    const numeric = Number(value);
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 10 ? Math.round(numeric * 10) / 10 : null;
+  }
+  function matchesRemoteRecordContent(localRecord, remoteRecord, remoteSource = WATCH_MODES.ARCHIVED) {
+    if (!localRecord || !remoteRecord) {
+      return false;
+    }
+    const sameRating = normalizeComparableRating(localRecord.rating) === normalizeComparableRating(remoteRecord.rating);
+    const sameReview = String(localRecord.review ?? "").trim() === String(remoteRecord.review ?? "").trim();
+    if (normalizeWatchMode(remoteSource, WATCH_MODES.ARCHIVED) === WATCH_MODES.ARCHIVED) {
+      return sameRating && sameReview;
+    }
+    const sameEpisode = sanitizeWatchedEpisode(localRecord.watchedEpisode, null) === sanitizeWatchedEpisode(remoteRecord.watchedEpisode, null);
+    return sameRating && sameReview && sameEpisode;
+  }
+
+  // src/core/review-ai.js
+  var MIN_AI_REVIEW_PAGE_CONTEXT_CHARS = 200;
+  var MAX_AI_REVIEW_PAGE_CONTEXT_CHARS = 12e3;
+  var DEFAULT_AI_REVIEW_PAGE_CONTEXT_CHARS = 2e3;
+  var MAX_AI_REVIEW_COMMENTS = 40;
+  var COMMENT_BUDGET_SHARE_WHEN_COMBINED = 0.6;
+  var MIN_TRUNCATED_COMMENT_CHARS = 18;
+  var REVIEW_AI_MODES = Object.freeze({
+    SUGGEST: "suggest",
+    POLISH: "polish"
+  });
+  var REVIEW_AI_STYLES = Object.freeze({
+    NATURAL: "natural",
+    CONCISE: "concise",
+    LITERARY: "literary",
+    CRITICAL: "critical"
+  });
+  var REVIEW_AI_LENGTHS = Object.freeze({
+    SHORT: "short",
+    MEDIUM: "medium",
+    LONG: "long"
+  });
+  var REVIEW_AI_STYLE_OPTIONS = Object.freeze([
+    Object.freeze({
+      id: REVIEW_AI_STYLES.NATURAL,
+      label: "自然口语",
+      guidance: "语气自然口语，像真实观众看完随手记下的短评，不端着、不客套"
+    }),
+    Object.freeze({
+      id: REVIEW_AI_STYLES.CONCISE,
+      label: "简短直白",
+      guidance: "表达直白利落，少形容词、直奔核心感受"
+    }),
+    Object.freeze({
+      id: REVIEW_AI_STYLES.LITERARY,
+      label: "细腻书面",
+      guidance: "用词偏细腻书面、有一点情绪余韵，但保持克制不矫情"
+    }),
+    Object.freeze({
+      id: REVIEW_AI_STYLES.CRITICAL,
+      label: "理性锐评",
+      guidance: "偏重叙事、演出或节奏判断，观点明确克制，不情绪化吹捧"
+    })
+  ]);
+  var REVIEW_AI_LENGTH_OPTIONS = Object.freeze([
+    Object.freeze({
+      id: REVIEW_AI_LENGTHS.SHORT,
+      label: "短句精简（约 15–40 字）",
+      shortLabel: "短句精简",
+      guidance: "严格控制字数，每条约 15–40 个汉字，一句话点透即可，不要写成多句段落",
+      polishGuidance: "严格保持简短，尽量贴近或短于原句字数（优先约 15–50 字），不要扩写成小作文"
+    }),
+    Object.freeze({
+      id: REVIEW_AI_LENGTHS.MEDIUM,
+      label: "适中短评（约 40–80 字）",
+      shortLabel: "适中短评",
+      guidance: "每条控制在约 40–80 个汉字，1–2 句话说清印象，不要啰嗦铺垫",
+      polishGuidance: "保持紧凑短评篇幅（约 40–80 字），理顺衔接即可，不要大幅拉长"
+    }),
+    Object.freeze({
+      id: REVIEW_AI_LENGTHS.LONG,
+      label: "稍作展开（约 80–130 字）",
+      shortLabel: "稍作展开",
+      guidance: "每条控制在约 80–130 个汉字，2–3 句话兼顾亮点与保留点，避免空话",
+      polishGuidance: "可在忠实原意前提下顺滑补足过渡，整体控制在约 80–130 字，避免空洞堆砌"
+    })
+  ]);
+  var POLISH_QUICK_TWEAKS = Object.freeze([
+    "更简短",
+    "更口语",
+    "更有文采",
+    "更客观"
+  ]);
+  var AI_REVIEW_PLACEHOLDERS = Object.freeze([
+    "{title}",
+    "{season}",
+    "{aliases}",
+    "{progress}",
+    "{rating}",
+    "{summary}",
+    "{characters}",
+    "{actors}",
+    "{staff}",
+    "{tags}",
+    "{comments}",
+    "{pageText}",
+    "{draft}",
+    "{tweak}",
+    "{style}",
+    "{length}",
+    "{count}",
+    "{requirements}",
+    "{extraInstruction}"
+  ]);
+  var DEFAULT_AI_REVIEW_SYSTEM_PROMPT = "你是克制的个人番剧短评助手。请用简短、自然、具体的中文协助用户起草或润色番剧短评。字数务必精简、不要啰嗦，也不要擅自扩写成小作文；少用“神作/天花板/视觉盛宴/扣人心弦/不容错过”等空洞套话，不使用 Markdown、序号或表情符号。涉及角色、声优或制作人员时须严格以提供的资料为准，未提供的不要编造。只输出合法 JSON。";
+  var DEFAULT_AI_REVIEW_CONFIG = Object.freeze({
+    enabled: true,
+    autoSummarize: false,
+    autoGenerateOnOpen: true,
+    showSummary: true,
+    style: REVIEW_AI_STYLES.NATURAL,
+    length: REVIEW_AI_LENGTHS.SHORT,
+    suggestionCount: 3,
+    includeLexicon: true,
+    includePageComments: true,
+    includePageText: false,
+    maxPageContextChars: DEFAULT_AI_REVIEW_PAGE_CONTEXT_CHARS,
+    avoidSpoilers: true,
+    extraInstruction: "",
+    systemPrompt: "",
+    suggestTemplate: "",
+    polishTemplate: ""
+  });
+  var SUGGEST_JSON_CONTRACT = '仅输出合法 JSON，格式：{"summary":"一句话看点总结（不超过35字，无需总结时留空字符串）","suggestions":[{"angle":"2到6字角度标签","text":"简短评价正文"}]}';
+  var POLISH_JSON_CONTRACT = '仅输出合法 JSON，格式：{"revisions":[{"label":"2到6字版本标签","text":"润色后的短评正文","note":"不超过14字的改动说明"}]}';
+  function normalizePromptText2(value, maxLength) {
+    const normalized = String(value ?? "").replace(/\r\n?/gu, "\n").trim();
+    if (!normalized) {
+      return "";
+    }
+    const chars = [...normalized];
+    return chars.length > maxLength ? chars.slice(0, maxLength).join("").trim() : normalized;
+  }
+  function cleanSingleLine(value, maxLength = 120) {
+    const normalized = String(value ?? "").replace(/\s+/gu, " ").trim();
+    if (!normalized) {
+      return "";
+    }
+    const chars = [...normalized];
+    return chars.length > maxLength ? `${chars.slice(0, maxLength).join("").trim()}…` : normalized;
+  }
+  function clampSuggestionCount(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      return DEFAULT_AI_REVIEW_CONFIG.suggestionCount;
+    }
+    return Math.min(5, Math.max(2, Math.round(number)));
+  }
+  function clampPageContextChars(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) {
+      return DEFAULT_AI_REVIEW_PAGE_CONTEXT_CHARS;
+    }
+    return Math.min(
+      MAX_AI_REVIEW_PAGE_CONTEXT_CHARS,
+      Math.max(MIN_AI_REVIEW_PAGE_CONTEXT_CHARS, Math.round(number))
+    );
+  }
+  function codePointLength(value) {
+    return [...String(value ?? "")].length;
+  }
+  function contextDedupeKey(value) {
+    const text = String(value ?? "").trim();
+    return normalizeTitle(text) || text.toLocaleLowerCase();
+  }
+  function packCommentsToBudget(rawComments, budget, maxCount = MAX_AI_REVIEW_COMMENTS) {
+    if (budget <= 0 || maxCount <= 0) {
+      return { comments: [], chars: 0 };
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const comments = [];
+    let usedChars = 0;
+    for (const raw of Array.isArray(rawComments) ? rawComments : []) {
+      const cleaned = cleanCommentText(raw, 240);
+      const key = contextDedupeKey(cleaned);
+      if (!cleaned || !key || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const length = codePointLength(cleaned);
+      if (usedChars + length <= budget) {
+        comments.push(cleaned);
+        usedChars += length;
+      } else {
+        const remaining = budget - usedChars;
+        if (remaining >= MIN_TRUNCATED_COMMENT_CHARS) {
+          const clipped = sliceByCodePoints(cleaned, remaining, { ellipsis: true });
+          if (clipped) {
+            comments.push(clipped);
+            usedChars += codePointLength(clipped);
+          }
+        }
+        break;
+      }
+      if (comments.length >= maxCount) {
+        break;
+      }
+    }
+    return { comments, chars: usedChars };
+  }
+  function deduplicatePageTextAgainstComments(cleanedPageText, comments, budget) {
+    if (!cleanedPageText || budget <= 0) {
+      return { pageText: "", chars: 0 };
+    }
+    const commentKeySet = /* @__PURE__ */ new Set();
+    const commentKeyList = [];
+    for (const comment of comments) {
+      const key = contextDedupeKey(comment.replace(/…$/u, ""));
+      if (key && !commentKeySet.has(key)) {
+        commentKeySet.add(key);
+        commentKeyList.push(key);
+      }
+    }
+    const keptLines = [];
+    for (const line of cleanedPageText.split("\n")) {
+      const key = contextDedupeKey(line);
+      if (!key) {
+        continue;
+      }
+      if (commentKeySet.has(key)) {
+        continue;
+      }
+      const overlapsComment = commentKeyList.some(
+        (commentKey) => key.length >= 8 && commentKey.includes(key) || commentKey.length >= 10 && key.includes(commentKey) && key.length <= commentKey.length + 24
+      );
+      if (overlapsComment) {
+        continue;
+      }
+      keptLines.push(line);
+    }
+    if (keptLines.length === 0) {
+      return { pageText: "", chars: 0 };
+    }
+    const pageText = sliceByCodePoints(keptLines.join("\n"), budget, { ellipsis: true });
+    return { pageText, chars: codePointLength(pageText) };
+  }
+  function summarizeReviewAiContext(snapshot) {
+    const commentCount = Array.isArray(snapshot?.comments) ? snapshot.comments.length : 0;
+    const commentChars = Number.isFinite(Number(snapshot?.commentChars)) ? Math.max(0, Math.round(Number(snapshot.commentChars))) : Array.isArray(snapshot?.comments) ? snapshot.comments.reduce((sum, entry) => sum + codePointLength(entry), 0) : 0;
+    const pageTextChars = Number.isFinite(Number(snapshot?.pageTextChars)) ? Math.max(0, Math.round(Number(snapshot.pageTextChars))) : codePointLength(snapshot?.pageText ?? "");
+    return {
+      commentCount,
+      commentChars,
+      pageTextChars,
+      totalChars: commentChars + pageTextChars
+    };
+  }
+  function normalizeAiReviewConfig(value) {
+    const input = value && typeof value === "object" ? value : {};
+    const boolOrDefault = (key) => input[key] === void 0 ? DEFAULT_AI_REVIEW_CONFIG[key] : Boolean(input[key]);
+    const style = Object.values(REVIEW_AI_STYLES).includes(input.style) ? input.style : DEFAULT_AI_REVIEW_CONFIG.style;
+    const length = Object.values(REVIEW_AI_LENGTHS).includes(input.length) ? input.length : DEFAULT_AI_REVIEW_CONFIG.length;
+    return {
+      enabled: boolOrDefault("enabled"),
+      autoSummarize: boolOrDefault("autoSummarize"),
+      autoGenerateOnOpen: boolOrDefault("autoGenerateOnOpen"),
+      showSummary: boolOrDefault("showSummary"),
+      style,
+      length,
+      suggestionCount: clampSuggestionCount(input.suggestionCount),
+      includeLexicon: boolOrDefault("includeLexicon"),
+      includePageComments: boolOrDefault("includePageComments"),
+      includePageText: boolOrDefault("includePageText"),
+      maxPageContextChars: clampPageContextChars(input.maxPageContextChars),
+      avoidSpoilers: boolOrDefault("avoidSpoilers"),
+      extraInstruction: normalizePromptText2(input.extraInstruction, 400),
+      systemPrompt: normalizePromptText2(input.systemPrompt, 1600),
+      suggestTemplate: normalizePromptText2(input.suggestTemplate, 2e3),
+      polishTemplate: normalizePromptText2(input.polishTemplate, 2e3)
+    };
+  }
+  function getStyleOption(styleId) {
+    return REVIEW_AI_STYLE_OPTIONS.find((option2) => option2.id === styleId) ?? REVIEW_AI_STYLE_OPTIONS[0];
+  }
+  function getLengthOption(lengthId) {
+    return REVIEW_AI_LENGTH_OPTIONS.find((option2) => option2.id === lengthId) ?? REVIEW_AI_LENGTH_OPTIONS[0];
+  }
+  function hasAiReviewApiKey(settings) {
+    return Boolean(String(settings?.ai?.apiKey ?? "").trim());
+  }
+  function isAiReviewReady(settings) {
+    return Boolean(settings?.aiReview?.enabled && hasAiReviewApiKey(settings));
+  }
+  function uniqueTexts(values, limit, maxLength = 40) {
+    const seen = /* @__PURE__ */ new Set();
+    const output = [];
+    for (const raw of Array.isArray(values) ? values : []) {
+      const text = cleanSingleLine(raw, maxLength);
+      if (!text) {
+        continue;
+      }
+      const key = text.toLocaleLowerCase();
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      output.push(text);
+      if (output.length >= limit) {
+        break;
+      }
+    }
+    return output;
+  }
+  function formatReviewProgressLabel({
+    mode = WATCH_MODES.ARCHIVED,
+    watchedEpisode = null,
+    totalEpisodes = null
+  } = {}) {
+    const ep = Number.isInteger(watchedEpisode) && watchedEpisode >= 0 ? watchedEpisode : null;
+    const total = Number.isInteger(totalEpisodes) && totalEpisodes > 0 ? totalEpisodes : null;
+    if (mode === WATCH_MODES.WATCHING) {
+      if (ep === 0) {
+        return "待看（第 0 集，尚未开播或未开始看）";
+      }
+      if (ep !== null) {
+        return total !== null ? `正在追（已看到第 ${ep} / ${total} 集）` : `正在追（已看到第 ${ep} 集）`;
+      }
+      return "正在追";
+    }
+    return total !== null ? `已看完（共 ${total} 集）` : "已看完";
+  }
+  function buildReviewAiContextSnapshot(item, options = {}) {
+    const title = cleanSingleLine(
+      options.displayTitle || item?.titleZh || item?.title || "",
+      100
+    );
+    const season = cleanSingleLine(options.season || "", 32);
+    const aliases = uniqueTexts(
+      [
+        item?.title,
+        item?.titleZh,
+        ...Array.isArray(item?.aliases) ? item.aliases : [],
+        ...Array.isArray(options.extraTitles) ? options.extraTitles : []
+      ].filter((entry) => cleanSingleLine(entry, 100) !== title),
+      4,
+      60
+    );
+    const mode = options.mode === WATCH_MODES.WATCHING ? WATCH_MODES.WATCHING : WATCH_MODES.ARCHIVED;
+    const watchedEpisode = Number.isInteger(options.watchedEpisode) && options.watchedEpisode >= 0 ? options.watchedEpisode : null;
+    const totalEpisodes = Number.isInteger(options.totalEpisodes) && options.totalEpisodes > 0 ? options.totalEpisodes : null;
+    const rating = hasNumericRating({ rating: options.rating }) ? Number(options.rating) : null;
+    const lexicon = options.lexicon && typeof options.lexicon === "object" ? options.lexicon : null;
+    const summary = cleanSingleLine(
+      options.summary || lexicon?.summary || "",
+      320
+    );
+    const characters = uniqueTexts(
+      (lexicon?.characters ?? []).map((entry) => entry?.text ?? entry),
+      8,
+      30
+    );
+    const actors = uniqueTexts(
+      (lexicon?.actors ?? []).map((entry) => entry?.text ?? entry),
+      6,
+      30
+    );
+    const staff = uniqueTexts(
+      (lexicon?.staff ?? []).map((entry) => {
+        const name = cleanSingleLine(entry?.text ?? entry, 26);
+        const role = cleanSingleLine(entry?.role ?? "", 18);
+        return name && role ? `${role}:${name}` : name;
+      }),
+      6,
+      46
+    );
+    const tags = uniqueTexts(
+      (lexicon?.tags ?? []).map((entry) => entry?.text ?? entry),
+      10,
+      24
+    );
+    const includePageComments = options.includePageComments === void 0 ? true : Boolean(options.includePageComments);
+    const includePageText = options.includePageText === void 0 ? Boolean(options.pageText) : Boolean(options.includePageText);
+    const maxPageContextChars = clampPageContextChars(options.maxPageContextChars);
+    const preCleanedPageText = includePageText ? cleanPageText(options.pageText ?? "", maxPageContextChars * 2) : "";
+    const commentBudget = !includePageComments ? 0 : preCleanedPageText ? Math.round(maxPageContextChars * COMMENT_BUDGET_SHARE_WHEN_COMBINED) : maxPageContextChars;
+    const packedComments = packCommentsToBudget(options.comments, commentBudget);
+    const pageTextBudget = includePageText ? Math.max(0, maxPageContextChars - packedComments.chars) : 0;
+    const packedPageText = deduplicatePageTextAgainstComments(
+      preCleanedPageText,
+      packedComments.comments,
+      pageTextBudget
+    );
+    return {
+      title,
+      season,
+      aliases,
+      mode,
+      watchedEpisode,
+      totalEpisodes,
+      progressLabel: formatReviewProgressLabel({
+        mode,
+        watchedEpisode,
+        totalEpisodes
+      }),
+      rating,
+      ratingLabel: rating !== null ? `${rating} / 10` : "暂未评分",
+      summary,
+      characters,
+      actors,
+      staff,
+      tags,
+      comments: packedComments.comments,
+      pageText: packedPageText.pageText,
+      commentCount: packedComments.comments.length,
+      commentChars: packedComments.chars,
+      pageTextChars: packedPageText.chars,
+      pageContextChars: packedComments.chars + packedPageText.chars,
+      maxPageContextChars
+    };
+  }
+  function renderTemplate(template, tokens) {
+    return String(template ?? "").replace(
+      /\{([a-zA-Z]+)\}/gu,
+      (match, key) => Object.prototype.hasOwnProperty.call(tokens, key) ? tokens[key] : match
+    ).replace(/\n{3,}/gu, "\n\n").trim();
+  }
+  function buildContextLines(snapshot, config) {
+    const lines = [];
+    const titleLine = snapshot.season ? `${snapshot.title || "未命名作品"}（${snapshot.season}）` : snapshot.title || "未命名作品";
+    lines.push(`作品：${titleLine}`);
+    if (snapshot.aliases.length > 0) {
+      lines.push(`别名：${snapshot.aliases.join(" / ")}`);
+    }
+    lines.push(`进度：${snapshot.progressLabel}`);
+    lines.push(`我的评分：${snapshot.ratingLabel}`);
+    if (config.includeLexicon) {
+      if (snapshot.summary) {
+        lines.push(`简介：${snapshot.summary}`);
+      }
+      if (snapshot.characters.length > 0) {
+        lines.push(`主要角色：${snapshot.characters.join("、")}`);
+      }
+      if (snapshot.actors.length > 0) {
+        lines.push(`声优：${snapshot.actors.join("、")}`);
+      }
+      if (snapshot.staff.length > 0) {
+        lines.push(`核心制作：${snapshot.staff.join("、")}`);
+      }
+      if (snapshot.tags.length > 0) {
+        lines.push(`标签：${snapshot.tags.join("、")}`);
+      }
+    } else if (snapshot.summary) {
+      lines.push(`简介：${snapshot.summary}`);
+    }
+    if (config.includePageComments && snapshot.comments.length > 0) {
+      lines.push(
+        `页面短评氛围参考（仅供把握讨论点，勿照搬）：
+${snapshot.comments.map((comment) => `- ${comment}`).join("\n")}`
+      );
+    }
+    if (config.includePageText && snapshot.pageText) {
+      lines.push(
+        `页面正文与讨论摘录（已清洗，仅供把握语境，勿照搬）：
+${snapshot.pageText}`
+      );
+    }
+    return lines;
+  }
+  function buildTemplateTokens(snapshot, config, extra = {}) {
+    const styleOption = getStyleOption(config.style);
+    const lengthOption = getLengthOption(config.length);
+    return {
+      title: snapshot.title,
+      season: snapshot.season,
+      aliases: snapshot.aliases.join(" / "),
+      progress: snapshot.progressLabel,
+      rating: snapshot.ratingLabel,
+      summary: snapshot.summary,
+      characters: config.includeLexicon ? snapshot.characters.join("、") : "",
+      actors: config.includeLexicon ? snapshot.actors.join("、") : "",
+      staff: config.includeLexicon ? snapshot.staff.join("、") : "",
+      tags: config.includeLexicon ? snapshot.tags.join("、") : "",
+      comments: config.includePageComments && snapshot.comments.length > 0 ? snapshot.comments.join("；") : "",
+      pageText: config.includePageText && snapshot.pageText ? snapshot.pageText : "",
+      draft: String(extra.draft ?? ""),
+      tweak: String(extra.tweak ?? ""),
+      style: `${styleOption.label}（${styleOption.guidance}）`,
+      length: `${lengthOption.label}（${extra.forPolish ? lengthOption.polishGuidance : lengthOption.guidance}）`,
+      count: String(config.suggestionCount),
+      requirements: String(extra.requirements ?? ""),
+      extraInstruction: config.extraInstruction
+    };
+  }
+  function ratingToneRule(rating, mode) {
+    if (mode === WATCH_MODES.WATCHING && rating === null) {
+      return "尚未评分且未看完，候选短评请偏向阶段性观感、初印象或观望期待，不要假装已经看完结局。";
+    }
+    if (rating === null) {
+      return "尚未评分，候选短评请覆盖不同角度（例如整体印象、制作/角色亮点、克制的保留意见），方便我按真实感受选用。";
+    }
+    if (rating >= 8.5) {
+      return `评分偏高（${rating}/10），语气整体肯定但保持具体、克制，避免浮夸吹捧。`;
+    }
+    if (rating >= 6.5) {
+      return `评分中上（${rating}/10），突出喜欢的点，也可以顺带保留一点小遗憾或挑人之处。`;
+    }
+    if (rating >= 4.5) {
+      return `评分中等偏保守（${rating}/10），客观平衡地写清亮点与不足。`;
+    }
+    return `评分偏低（${rating}/10），克制、直接地说出劝退点或不及预期之处，避免人身攻击。`;
+  }
+  function buildSuggestPrompt(settings, contextSnapshot) {
+    const config = normalizeAiReviewConfig(settings?.aiReview);
+    const styleOption = getStyleOption(config.style);
+    const lengthOption = getLengthOption(config.length);
+    const requirements = [
+      config.showSummary ? "先用 summary 给出 1 句不超过 35 字的极简看点/印象总结。" : 'summary 字段请直接返回空字符串 ""。',
+      `给出 ${config.suggestionCount} 条彼此角度不同的候选短评，适合直接填入个人番剧记录。`,
+      `字数要求：${lengthOption.guidance}。宁短勿长，绝不凑字数。`,
+      `表达风格：${styleOption.label}，${styleOption.guidance}。`,
+      ratingToneRule(contextSnapshot.rating, contextSnapshot.mode),
+      config.avoidSpoilers ? contextSnapshot.mode === WATCH_MODES.WATCHING ? "严格防剧透：绝对不要提及当前观看进度之后的剧情、反转或结局。" : "尽量避免剧透核心反转与结局细节。" : "",
+      config.extraInstruction ? `补充偏好：${config.extraInstruction}` : ""
+    ].filter(Boolean);
+    const numberedRequirements = requirements.map((line, index) => `${index + 1}. ${line}`).join("\n");
+    const system = config.systemPrompt || DEFAULT_AI_REVIEW_SYSTEM_PROMPT;
+    const user = config.suggestTemplate ? `${renderTemplate(
+      config.suggestTemplate,
+      buildTemplateTokens(contextSnapshot, config, {
+        requirements: numberedRequirements
+      })
+    )}
+
+${SUGGEST_JSON_CONTRACT}` : `${buildContextLines(contextSnapshot, config).join("\n")}
+
+请帮我生成初始化参考短评：
+${numberedRequirements}
+
+${SUGGEST_JSON_CONTRACT}`;
+    return { system, user };
+  }
+  function buildPolishPrompt(settings, contextSnapshot, options = {}) {
+    const draft = normalizePromptText2(options.draft, 2e3);
+    if (!draft) {
+      throw new Error("请先输入一点评价内容再润色");
+    }
+    const tweak = normalizePromptText2(options.tweak, 200);
+    const config = normalizeAiReviewConfig(settings?.aiReview);
+    const styleOption = getStyleOption(config.style);
+    const lengthOption = getLengthOption(config.length);
+    const wantsExpand = config.length === REVIEW_AI_LENGTHS.LONG || /展开|丰富|详细|扩写|多写/u.test(tweak);
+    const variantRule = wantsExpand ? "给出 2 个润色版本：第 1 个标签为「贴近原意」（只修顺语病与停顿，忠实保留语气和篇幅），第 2 个标签为「略作丰满」（在绝不编造新剧情或相反立场的前提下补顺表达）。" : "给出 2 个润色版本：第 1 个标签为「贴近原意」（尽量保留我的措辞与语气，仅修顺语病、错别字与标点，不要拉长字数），第 2 个标签为「更精炼」（进一步压缩冗词，更短更利落）。";
+    const requirements = [
+      "严格忠实于我的原始立场、情绪与事实，不要编造我没提到的剧情、角色或评价态度。",
+      variantRule,
+      `字数要求：${lengthOption.polishGuidance}。默认不要把短句拉长。`,
+      `表达风格：${styleOption.label}，${styleOption.guidance}。`,
+      "若我把已知作品、角色、声优或制作人员名字写错/简写，可在不改变语气的前提下顺手修正。",
+      config.avoidSpoilers ? "不要额外补充剧透性的后续剧情细节。" : "",
+      tweak ? `本次额外微调要求（优先满足）：${tweak}` : "",
+      config.extraInstruction ? `补充偏好：${config.extraInstruction}` : ""
+    ].filter(Boolean);
+    const numberedRequirements = requirements.map((line, index) => `${index + 1}. ${line}`).join("\n");
+    const system = config.systemPrompt || DEFAULT_AI_REVIEW_SYSTEM_PROMPT;
+    const user = config.polishTemplate ? `${renderTemplate(
+      config.polishTemplate,
+      buildTemplateTokens(contextSnapshot, config, {
+        draft,
+        tweak,
+        forPolish: true,
+        requirements: numberedRequirements
+      })
+    )}
+
+${POLISH_JSON_CONTRACT}` : `${buildContextLines(contextSnapshot, config).join("\n")}
+
+我的原始评价：
+${draft}
+
+润色要求：
+${numberedRequirements}
+
+${POLISH_JSON_CONTRACT}`;
+    return { system, user };
+  }
+  function cleanReviewBody(value) {
+    return String(value ?? "").replace(/\r\n?/gu, "\n").replace(/\n{3,}/gu, "\n\n").trim();
+  }
+  function parseSuggestResponse(parsed, maxCount = 5) {
+    const limit = clampSuggestionCount(maxCount);
+    const summary = cleanSingleLine(parsed?.summary ?? "", 80);
+    const rawList = Array.isArray(parsed?.suggestions) ? parsed.suggestions : Array.isArray(parsed?.items) ? parsed.items : [];
+    const seen = /* @__PURE__ */ new Set();
+    const suggestions = [];
+    for (const entry of rawList) {
+      const text = cleanReviewBody(
+        typeof entry === "string" ? entry : entry?.text ?? entry?.review ?? ""
+      );
+      if (!text) {
+        continue;
+      }
+      const key = text.toLocaleLowerCase();
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const angle = cleanSingleLine(
+        typeof entry === "string" ? "" : entry?.angle ?? entry?.label ?? "",
+        14
+      ) || `角度 ${suggestions.length + 1}`;
+      suggestions.push({ angle, text });
+      if (suggestions.length >= limit) {
+        break;
+      }
+    }
+    if (suggestions.length === 0) {
+      throw new Error("DeepSeek 未返回可用的参考评价");
+    }
+    return { summary, suggestions };
+  }
+  function parsePolishResponse(parsed) {
+    const rawList = Array.isArray(parsed?.revisions) ? parsed.revisions : Array.isArray(parsed?.versions) ? parsed.versions : [];
+    const seen = /* @__PURE__ */ new Set();
+    const revisions = [];
+    for (const entry of rawList) {
+      const text = cleanReviewBody(
+        typeof entry === "string" ? entry : entry?.text ?? entry?.review ?? ""
+      );
+      if (!text) {
+        continue;
+      }
+      const key = text.toLocaleLowerCase();
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const label = cleanSingleLine(
+        typeof entry === "string" ? "" : entry?.label ?? entry?.style ?? "",
+        14
+      ) || (revisions.length === 0 ? "贴近原意" : `版本 ${revisions.length + 1}`);
+      const note = cleanSingleLine(
+        typeof entry === "string" ? "" : entry?.note ?? entry?.reason ?? "",
+        32
+      );
+      revisions.push({ label, text, note });
+      if (revisions.length >= 3) {
+        break;
+      }
+    }
+    if (revisions.length === 0 && typeof parsed?.text === "string") {
+      const text = cleanReviewBody(parsed.text);
+      if (text) {
+        revisions.push({ label: "润色结果", text, note: "" });
+      }
+    }
+    if (revisions.length === 0) {
+      throw new Error("DeepSeek 未返回可用的润色结果");
+    }
+    return { revisions };
+  }
+  function applyAiReviewText(currentText, candidateText, mode = "replace") {
+    const previousValue = String(currentText ?? "");
+    const insertion = cleanReviewBody(candidateText);
+    if (!insertion) {
+      return {
+        value: previousValue,
+        cursor: previousValue.length,
+        previousValue
+      };
+    }
+    if (mode !== "append") {
+      return {
+        value: insertion,
+        cursor: insertion.length,
+        previousValue
+      };
+    }
+    const base = previousValue.replace(/\s+$/u, "");
+    if (!base) {
+      return {
+        value: insertion,
+        cursor: insertion.length,
+        previousValue
+      };
+    }
+    const separator = base.includes("\n") ? "\n" : /[。！？!?…；;，,、]$/u.test(base) ? "" : "。";
+    const value = `${base}${separator}${insertion}`;
+    return {
+      value,
+      cursor: value.length,
+      previousValue
+    };
+  }
+  function hashPromptFingerprint(value) {
+    const text = String(value ?? "");
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16).padStart(8, "0");
+  }
+  async function generateReviewSuggestionsWithDeepSeek(settings, contextSnapshot, options = {}) {
+    const config = normalizeAiReviewConfig(settings?.aiReview);
+    if (!config.enabled) {
+      throw new Error("AI 评价尚未启用");
+    }
+    const prompt = buildSuggestPrompt({ ...settings, aiReview: config }, contextSnapshot);
+    const parsed = await requestDeepSeekJson(settings, {
+      requestJsonImpl: options.requestJsonImpl,
+      temperature: 0.65,
+      maxTokens: 520,
+      timeout: 3e4,
+      messages: [
+        { role: "system", content: prompt.system },
+        { role: "user", content: prompt.user }
+      ]
+    });
+    return parseSuggestResponse(parsed, config.suggestionCount);
+  }
+  async function polishReviewWithDeepSeek(settings, contextSnapshot, input = {}, options = {}) {
+    const config = normalizeAiReviewConfig(settings?.aiReview);
+    if (!config.enabled) {
+      throw new Error("AI 评价尚未启用");
+    }
+    const prompt = buildPolishPrompt(
+      { ...settings, aiReview: config },
+      contextSnapshot,
+      input
+    );
+    const parsed = await requestDeepSeekJson(settings, {
+      requestJsonImpl: options.requestJsonImpl,
+      temperature: 0.45,
+      maxTokens: 480,
+      timeout: 3e4,
+      messages: [
+        { role: "system", content: prompt.system },
+        { role: "user", content: prompt.user }
+      ]
+    });
+    return parsePolishResponse(parsed);
+  }
+
+  // src/core/settings.js
+  var SETTINGS_KEY = "bangumi-scout.settings.v1";
+  var INDEX_SOURCES = Object.freeze({
+    BANGUMI_DATA: "bangumi-data",
+    CUSTOM: "custom"
+  });
+  var UPDATE_FREQUENCIES = Object.freeze({
+    STARTUP: "startup",
+    DAILY: "daily",
+    WEEKLY: "weekly",
+    MANUAL: "manual"
+  });
+  var DEFAULT_SETTINGS = Object.freeze({
+    index: {
+      enabled: true,
+      source: INDEX_SOURCES.BANGUMI_DATA,
+      customIndexUrl: "",
+      updateFrequency: UPDATE_FREQUENCIES.DAILY
+    },
+    matching: {
+      fuzzyThreshold: 0.42,
+      useRegexCandidates: true,
+      autoAiThreshold: 0.62
+    },
+    ai: {
+      enabled: false,
+      autoFallback: false,
+      apiKey: "",
+      baseUrl: "https://api.deepseek.com",
+      model: "deepseek-chat",
+      maxContextChars: 6e3
+    },
+    aiReview: {
+      ...DEFAULT_AI_REVIEW_CONFIG
+    },
+    github: {
+      enabled: false,
+      repositoryUrl: "",
+      token: "",
+      branch: "main",
+      lastSyncedAt: ""
+    },
+    mangaPrompt: {
+      ...DEFAULT_MANGA_PROMPT_CONFIG
+    },
+    ui: {
+      launcherVisible: true,
+      panelWidth: 420,
+      panelHeight: 680
+    }
+  });
+  function clone(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+  function mergeSettings(base, incoming) {
+    const result = clone(base);
+    if (!incoming || typeof incoming !== "object") {
+      return result;
+    }
+    for (const section of Object.keys(result)) {
+      if (incoming[section] && typeof incoming[section] === "object" && !Array.isArray(incoming[section])) {
+        Object.assign(result[section], incoming[section]);
+      }
+    }
+    return sanitizeSettings(result);
+  }
+  function sanitizeSettings(input) {
+    const settings = mergeRawDefaults(input);
+    settings.index.enabled = Boolean(settings.index.enabled);
+    settings.index.source = Object.values(INDEX_SOURCES).includes(
+      settings.index.source
+    ) ? settings.index.source : INDEX_SOURCES.BANGUMI_DATA;
+    settings.index.customIndexUrl = String(
+      settings.index.customIndexUrl ?? ""
+    ).trim();
+    settings.index.updateFrequency = Object.values(UPDATE_FREQUENCIES).includes(
+      settings.index.updateFrequency
+    ) ? settings.index.updateFrequency : UPDATE_FREQUENCIES.DAILY;
+    settings.matching.fuzzyThreshold = clampNumber(
+      settings.matching.fuzzyThreshold,
+      0.15,
+      0.8,
+      0.42
+    );
+    settings.matching.useRegexCandidates = Boolean(
+      settings.matching.useRegexCandidates
+    );
+    settings.matching.autoAiThreshold = clampNumber(
+      settings.matching.autoAiThreshold,
+      0.3,
+      0.95,
+      0.62
+    );
+    settings.ai.enabled = Boolean(settings.ai.enabled);
+    settings.ai.autoFallback = Boolean(settings.ai.autoFallback);
+    settings.ai.apiKey = String(settings.ai.apiKey ?? "").trim();
+    settings.ai.baseUrl = String(settings.ai.baseUrl ?? "").trim() || "https://api.deepseek.com";
+    settings.ai.model = String(settings.ai.model ?? "").trim() || "deepseek-chat";
+    settings.ai.maxContextChars = Math.round(
+      clampNumber(settings.ai.maxContextChars, 1e3, 16e3, 6e3)
+    );
+    settings.aiReview = normalizeAiReviewConfig(settings.aiReview);
+    settings.github.enabled = Boolean(settings.github.enabled);
+    settings.github.repositoryUrl = String(
+      settings.github.repositoryUrl ?? ""
+    ).trim();
+    settings.github.token = String(settings.github.token ?? "").trim();
+    settings.github.branch = String(settings.github.branch ?? "").trim() || "main";
+    settings.github.lastSyncedAt = String(
+      settings.github.lastSyncedAt ?? ""
+    ).trim();
+    settings.mangaPrompt = normalizeMangaPromptConfig(settings.mangaPrompt);
+    settings.ui.launcherVisible = Boolean(settings.ui.launcherVisible);
+    settings.ui.panelWidth = Math.round(
+      clampNumber(settings.ui.panelWidth, 340, 1100, 420)
+    );
+    settings.ui.panelHeight = Math.round(
+      clampNumber(settings.ui.panelHeight, 420, 1e3, 680)
+    );
+    return settings;
+  }
+  function mergeRawDefaults(input) {
+    const result = clone(DEFAULT_SETTINGS);
+    if (!input || typeof input !== "object") {
+      return result;
+    }
+    for (const section of Object.keys(result)) {
+      if (input[section] && typeof input[section] === "object") {
+        Object.assign(result[section], input[section]);
+      }
+    }
+    return result;
+  }
+  function clampNumber(value, min, max, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      return fallback;
+    }
+    return Math.min(max, Math.max(min, number));
+  }
+  function rawGet(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function rawSet(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function loadSettings() {
+    const stored = rawGet(SETTINGS_KEY, "");
+    if (!stored) {
+      return clone(DEFAULT_SETTINGS);
+    }
+    try {
+      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+      return mergeSettings(DEFAULT_SETTINGS, parsed);
+    } catch {
+      return clone(DEFAULT_SETTINGS);
+    }
+  }
+  function createSettingsStore() {
+    let value = loadSettings();
+    const listeners = /* @__PURE__ */ new Set();
+    function notify() {
+      for (const listener of listeners) {
+        listener(clone(value));
+      }
+    }
+    return {
+      get() {
+        return clone(value);
+      },
+      update(patch) {
+        value = mergeSettings(value, patch);
+        rawSet(SETTINGS_KEY, JSON.stringify(value));
+        notify();
+        return clone(value);
+      },
+      reset() {
+        value = clone(DEFAULT_SETTINGS);
+        rawSet(SETTINGS_KEY, JSON.stringify(value));
+        notify();
+        return clone(value);
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      }
+    };
+  }
+
+  // src/core/site-allowlist.js
+  var ENABLED_SITE_DOMAINS = Object.freeze([
+    "bilibili.com",
+    "bilibili.tv",
+    "bangumi.tv",
+    "bgm.tv",
+    "acfun.cn",
+    "iqiyi.com",
+    "iq.com",
+    "v.qq.com",
+    "youku.com",
+    "mgtv.com",
+    "tv.sohu.com",
+    "pptv.com",
+    "1905.com",
+    "le.com",
+    "douban.com",
+    "imdb.com",
+    "themoviedb.org",
+    "thetvdb.com",
+    "myanimelist.net",
+    "anilist.co",
+    "anidb.net",
+    "annict.com",
+    "filmarks.com",
+    "kitsu.app",
+    "shikimori.one",
+    "simkl.com",
+    "trakt.tv",
+    "crunchyroll.com",
+    "netflix.com",
+    "primevideo.com",
+    "disneyplus.com",
+    "hulu.com",
+    "hulu.jp",
+    "max.com",
+    "hbomax.com",
+    "tv.apple.com",
+    "viki.com",
+    "wetv.vip",
+    "viu.com",
+    "ani.gamer.com.tw",
+    "nicovideo.jp",
+    "abema.tv",
+    "unext.jp",
+    "animestore.docomo.ne.jp"
+  ]);
+  var SITE_MODES = Object.freeze({
+    FLOATING: "floating",
+    PASSIVE: "passive"
+  });
+  function normalizedHostname(value) {
+    return String(value ?? "").trim().toLocaleLowerCase().replace(/\.$/u, "");
+  }
+  function isEnabledSite(input) {
+    let url;
+    try {
+      url = input instanceof URL ? input : new URL(String(input ?? ""));
+    } catch {
+      return false;
+    }
+    if (!["http:", "https:"].includes(url.protocol)) {
+      return false;
+    }
+    const hostname = normalizedHostname(url.hostname);
+    return ENABLED_SITE_DOMAINS.some(
+      (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
+    );
+  }
+  function siteModeForUrl(input) {
+    return isEnabledSite(input) ? SITE_MODES.FLOATING : SITE_MODES.PASSIVE;
+  }
+
+  // src/core/personal-records.js
+  var RECORDS_KEY = "bangumi-scout.personal-records.v1";
+  function sanitizeModeSource(value) {
+    return value === "auto" || value === "manual" || value === "remote" ? value : null;
+  }
+  function rawGet2(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function rawSet2(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function loadRecords() {
+    const stored = rawGet2(RECORDS_KEY, "");
+    if (!stored) {
+      return {};
+    }
+    try {
+      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function sanitizeRecord(record) {
+    const rawRating = record?.rating;
+    const rating = rawRating === null || rawRating === void 0 || String(rawRating).trim() === "" ? NaN : Number(rawRating);
+    return {
+      rating: Number.isFinite(rating) && rating >= 0 && rating <= 10 ? Math.round(rating * 10) / 10 : null,
+      review: String(record?.review ?? "").slice(0, 2e4),
+      mode: normalizeWatchMode(record?.mode, null),
+      modeSource: sanitizeModeSource(record?.modeSource),
+      watchedEpisode: sanitizeWatchedEpisode(record?.watchedEpisode, null),
+      remoteSource: normalizeWatchMode(record?.remoteSource, null),
+      syncedFromRemote: Boolean(record?.syncedFromRemote),
+      updatedAt: String(record?.updatedAt ?? "")
+    };
+  }
+  function createPersonalRecordStore() {
+    let records = loadRecords();
+    function persist() {
+      try {
+        rawSet2(RECORDS_KEY, JSON.stringify(records));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return {
+      get(itemId) {
+        return sanitizeRecord(records[String(itemId ?? "")]);
+      },
+      save(itemId, record, options = {}) {
+        const key = String(itemId ?? "");
+        if (!key) {
+          return null;
+        }
+        const requestedTimestamp = String(record?.updatedAt ?? "");
+        const preservedTimestamp = options.preserveUpdatedAt && Number.isFinite(Date.parse(requestedTimestamp)) ? new Date(requestedTimestamp).toISOString() : null;
+        const next = {
+          ...sanitizeRecord(record),
+          updatedAt: preservedTimestamp ?? (/* @__PURE__ */ new Date()).toISOString()
+        };
+        records = { ...records, [key]: next };
+        persist();
+        return next;
+      },
+      remove(itemId) {
+        const key = String(itemId ?? "");
+        if (!key || !Object.hasOwn(records, key)) {
+          return false;
+        }
+        const next = { ...records };
+        delete next[key];
+        records = next;
+        persist();
+        return true;
+      }
+    };
+  }
+
+  // src/core/recognition-cache.js
+  var CACHE_KEY = "bangumi-scout.recognition-drafts.v1";
+  function sanitizeModeSource2(value) {
+    return value === "auto" || value === "manual" || value === "remote" ? value : null;
+  }
+  var MAX_DRAFTS = 20;
+  function rawGet3(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function rawSet3(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function pageKey(pageUrl) {
+    try {
+      const url = new URL(pageUrl);
+      return `${url.origin}${url.pathname}`;
+    } catch {
+      return String(pageUrl ?? "");
+    }
+  }
+  function loadDrafts() {
+    const stored = rawGet3(CACHE_KEY, "");
+    if (!stored) {
+      return {};
+    }
+    try {
+      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function draftTimestamp(draft) {
+    const timestamp2 = Date.parse(String(draft?.updatedAt ?? ""));
+    return Number.isFinite(timestamp2) ? timestamp2 : 0;
+  }
+  function sanitizeRecognitionResult(result) {
+    if (!result || typeof result !== "object") {
+      return null;
+    }
+    const context = result.context ?? {};
+    return {
+      status: String(result.status ?? "unmatched"),
+      best: result.best ?? null,
+      results: Array.isArray(result.results) ? result.results.slice(0, 10) : [],
+      titleCandidates: Array.isArray(result.titleCandidates) ? result.titleCandidates.slice(0, 8) : [],
+      aiResult: result.aiResult ?? null,
+      bilibiliMetadata: result.bilibiliMetadata ?? null,
+      diagnostics: Array.isArray(result.diagnostics) ? result.diagnostics.slice(0, 8) : [],
+      context: {
+        ...context,
+        summary: String(context.summary ?? "").slice(0, 5e3),
+        comments: Array.isArray(context.comments) ? context.comments.slice(0, 8) : [],
+        titleMentions: Array.isArray(context.titleMentions) ? context.titleMentions.slice(0, 12) : []
+      }
+    };
+  }
+  function sanitizeDraft(draft) {
+    const item = draft?.item;
+    const selectedResult = draft?.selectedResult;
+    if (!item?.id && !selectedResult?.item?.id) {
+      return null;
+    }
+    const rawRating = draft?.rating;
+    const rating = rawRating === null || rawRating === void 0 || String(rawRating).trim() === "" ? NaN : Number(rawRating);
+    return {
+      item: item?.id ? item : selectedResult.item,
+      selectedResult: selectedResult?.item?.id ? selectedResult : null,
+      recognitionResult: sanitizeRecognitionResult(draft?.recognitionResult),
+      rating: Number.isFinite(rating) && rating >= 0 && rating <= 10 ? Math.round(rating * 10) / 10 : null,
+      review: String(draft?.review ?? "").slice(0, 2e4),
+      mode: normalizeWatchMode(draft?.mode, null),
+      modeSource: sanitizeModeSource2(draft?.modeSource),
+      watchedEpisode: sanitizeWatchedEpisode(draft?.watchedEpisode, null),
+      remoteSource: normalizeWatchMode(draft?.remoteSource, null),
+      syncedFromRemote: Boolean(draft?.syncedFromRemote),
+      updatedAt: String(draft?.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString())
+    };
+  }
+  function createRecognitionCacheStore() {
+    let drafts = loadDrafts();
+    function persist() {
+      const entries = Object.entries(drafts).sort(
+        ([, left], [, right]) => draftTimestamp(right) - draftTimestamp(left)
+      ).slice(0, MAX_DRAFTS);
+      drafts = Object.fromEntries(entries);
+      rawSet3(CACHE_KEY, JSON.stringify(drafts));
+    }
+    return {
+      get(pageUrl) {
+        const entry = drafts[pageKey(pageUrl)];
+        return entry ? sanitizeDraft(entry) : null;
+      },
+      getLatest(options = {}) {
+        const excludedPage = options.excludePageUrl ? pageKey(options.excludePageUrl) : null;
+        const predicate = typeof options.predicate === "function" ? options.predicate : null;
+        const ordered = Object.entries(drafts).filter(([key]) => key !== excludedPage).sort(
+          ([, left], [, right]) => draftTimestamp(right) - draftTimestamp(left)
+        );
+        for (const [pageUrl, entry] of ordered) {
+          const draft = sanitizeDraft(entry);
+          if (!draft) {
+            continue;
+          }
+          if (predicate && !predicate(draft, pageUrl)) {
+            continue;
+          }
+          return { pageUrl, draft };
+        }
+        return null;
+      },
+      save(pageUrl, draft) {
+        const key = pageKey(pageUrl);
+        const value = sanitizeDraft({
+          ...draft,
+          updatedAt: draft?.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+        });
+        if (!key || !value) {
+          return null;
+        }
+        drafts = { ...drafts, [key]: value };
+        persist();
+        return value;
+      },
+      clear(pageUrl) {
+        const key = pageKey(pageUrl);
+        if (!drafts[key]) {
+          return false;
+        }
+        const next = { ...drafts };
+        delete next[key];
+        drafts = next;
+        persist();
+        return true;
+      },
+      clearItem(itemId) {
+        const id = String(itemId ?? "");
+        if (!id) {
+          return false;
+        }
+        const next = Object.fromEntries(
+          Object.entries(drafts).filter(
+            ([, entry]) => String(entry?.item?.id ?? "") !== id
+          )
+        );
+        if (Object.keys(next).length === Object.keys(drafts).length) {
+          return false;
+        }
+        drafts = next;
+        persist();
+        return true;
+      }
+    };
+  }
+
+  // src/core/cover-url.js
+  function normalizeCoverUrl(value) {
+    if (typeof value !== "string") {
+      return null;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return null;
+    }
+    const resolved = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+    return /^(?:https?:\/\/|data:image\/)/iu.test(resolved) ? resolved : null;
+  }
+
+  // src/recognizers/bangumi.js
+  var BANGUMI_USER_AGENT = "anime-index-userscript/0.8.4";
+  var BANGUMI_REQUEST_TIMEOUT_MS = 12e3;
+  var EPISODE_PAGE_LIMIT = 100;
+  var MAX_EPISODE_PAGES = 20;
+  function isIsoDate(value) {
+    return /^\d{4}-\d{2}-\d{2}$/u.test(String(value ?? "").trim());
+  }
+  function formatLocalDateKey(now = Date.now()) {
+    const date = now instanceof Date ? now : new Date(now);
+    const safe = Number.isFinite(date.getTime()) ? date : /* @__PURE__ */ new Date();
+    const year = String(safe.getFullYear()).padStart(4, "0");
+    const month = String(safe.getMonth() + 1).padStart(2, "0");
+    const day = String(safe.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+  function extractBangumiCoverUrl(subject) {
+    return [
+      subject?.images?.large,
+      subject?.images?.common,
+      subject?.images?.medium,
+      subject?.images?.small,
+      subject?.images?.grid,
+      subject?.image
+    ].map(normalizeCoverUrl).find(Boolean) ?? null;
+  }
+  function extractBangumiTotalEpisodes(subject) {
+    return sanitizeTotalEpisodes(subject?.total_episodes) ?? sanitizeTotalEpisodes(subject?.eps) ?? null;
+  }
+  function extractBangumiEpisodeProgress(subject, episodes, todayDateKey = formatLocalDateKey(), options = {}) {
+    const totalEpisodes = extractBangumiTotalEpisodes(subject) ?? sanitizeTotalEpisodes(options.fallbackTotalEpisodes);
+    const subjectDateRaw = String(subject?.date ?? "").trim();
+    const subjectDate = isIsoDate(subjectDateRaw) ? subjectDateRaw : null;
+    const coverUrl = extractBangumiCoverUrl(subject);
+    const eps = sanitizeTotalEpisodes(subject?.eps);
+    if (!Array.isArray(episodes)) {
+      return {
+        coverUrl,
+        totalEpisodes,
+        eps,
+        date: subjectDate,
+        airedEpisodes: null,
+        isCompleted: false,
+        dateKey: todayDateKey
+      };
+    }
+    const mainEpisodes = episodes.filter(
+      (episode) => Number(episode?.type ?? 0) === 0
+    );
+    let airedCount = 0;
+    let datedEpisodeCount = 0;
+    for (const episode of mainEpisodes) {
+      const airdate = String(episode?.airdate ?? "").trim();
+      if (!isIsoDate(airdate)) {
+        continue;
+      }
+      datedEpisodeCount += 1;
+      if (airdate <= todayDateKey) {
+        airedCount += 1;
+      }
+    }
+    let airedEpisodes = sanitizeWatchedEpisode(airedCount, 0);
+    if (airedEpisodes === 0 && totalEpisodes === 1 && subjectDate && subjectDate <= todayDateKey) {
+      airedEpisodes = 1;
+    } else if (datedEpisodeCount === 0 && airedEpisodes === 0) {
+      if (options.ended && totalEpisodes !== null) {
+        airedEpisodes = totalEpisodes;
+      } else if (subjectDate && subjectDate > todayDateKey || options.upcoming) {
+        airedEpisodes = 0;
+      } else {
+        airedEpisodes = null;
+      }
+    }
+    const isCompleted = Boolean(
+      totalEpisodes !== null && airedEpisodes !== null && airedEpisodes >= totalEpisodes
+    );
+    return {
+      coverUrl,
+      totalEpisodes,
+      eps,
+      date: subjectDate,
+      airedEpisodes,
+      isCompleted,
+      dateKey: todayDateKey
+    };
+  }
+  async function fetchBangumiSubjectInfo(subjectId) {
+    const id = String(subjectId ?? "").trim();
+    if (!id) {
+      return { coverUrl: null, totalEpisodes: null, eps: null, date: null };
+    }
+    const subject = await requestJson(
+      `https://api.bgm.tv/v0/subjects/${encodeURIComponent(id)}`,
+      {
+        timeout: BANGUMI_REQUEST_TIMEOUT_MS,
+        headers: {
+          Accept: "application/json",
+          "User-Agent": BANGUMI_USER_AGENT
+        }
+      }
+    );
+    const rawDate = String(subject?.date ?? "").trim();
+    return {
+      coverUrl: extractBangumiCoverUrl(subject),
+      totalEpisodes: extractBangumiTotalEpisodes(subject),
+      eps: sanitizeTotalEpisodes(subject?.eps),
+      date: isIsoDate(rawDate) ? rawDate : null
+    };
+  }
+  async function fetchBangumiEpisodes(subjectId, options = {}) {
+    const id = String(subjectId ?? "").trim();
+    if (!id) {
+      return [];
+    }
+    const encodedId = encodeURIComponent(id);
+    const request = options.requestJson ?? requestJson;
+    const episodes = [];
+    for (let page = 0; page < MAX_EPISODE_PAGES; page += 1) {
+      const offset = page * EPISODE_PAGE_LIMIT;
+      const payload = await request(
+        `https://api.bgm.tv/v0/episodes?subject_id=${encodedId}&type=0&limit=${EPISODE_PAGE_LIMIT}&offset=${offset}`,
+        {
+          timeout: BANGUMI_REQUEST_TIMEOUT_MS,
+          headers: {
+            Accept: "application/json",
+            "User-Agent": BANGUMI_USER_AGENT
+          }
+        }
+      );
+      const batch = Array.isArray(payload?.data) ? payload.data : [];
+      episodes.push(...batch);
+      const total = Number(payload?.total) || 0;
+      if (!batch.length || batch.length < EPISODE_PAGE_LIMIT || total > 0 && offset + batch.length >= total) {
+        break;
+      }
+    }
+    return episodes;
+  }
+  async function fetchBangumiEpisodeProgress(subjectId, options = {}) {
+    const id = String(subjectId ?? "").trim();
+    const todayDateKey = formatLocalDateKey(options.now ?? Date.now());
+    const fallbackTotal = sanitizeTotalEpisodes(options.fallbackTotalEpisodes);
+    if (!id) {
+      return {
+        coverUrl: null,
+        totalEpisodes: fallbackTotal,
+        eps: null,
+        date: null,
+        airedEpisodes: null,
+        isCompleted: false,
+        dateKey: todayDateKey,
+        airedError: false
+      };
+    }
+    const shouldFetchSubject = fallbackTotal === null || fallbackTotal <= 1;
+    const [subjectResult, episodesResult] = await Promise.allSettled([
+      shouldFetchSubject ? fetchBangumiSubjectInfo(id) : Promise.resolve({
+        coverUrl: null,
+        totalEpisodes: fallbackTotal,
+        eps: null,
+        date: null
+      }),
+      fetchBangumiEpisodes(id)
+    ]);
+    const subjectOk = subjectResult.status === "fulfilled";
+    const episodesOk = episodesResult.status === "fulfilled";
+    if ((!shouldFetchSubject || !subjectOk) && !episodesOk) {
+      throw episodesResult.reason;
+    }
+    const subject = subjectOk ? {
+      total_episodes: subjectResult.value?.totalEpisodes,
+      eps: subjectResult.value?.eps,
+      date: subjectResult.value?.date,
+      image: subjectResult.value?.coverUrl
+    } : null;
+    const progress = extractBangumiEpisodeProgress(
+      subject,
+      episodesOk ? episodesResult.value : null,
+      todayDateKey,
+      {
+        fallbackTotalEpisodes: fallbackTotal,
+        ended: Boolean(options.ended),
+        upcoming: Boolean(options.upcoming)
+      }
+    );
+    return {
+      ...progress,
+      airedError: !episodesOk
+    };
+  }
+  async function fetchBangumiCover(subjectId) {
+    const info = await fetchBangumiSubjectInfo(subjectId);
+    return info.coverUrl;
+  }
+
+  // src/core/cover-cache.js
+  var COVER_CACHE_KEY = "bangumi-scout.cover-cache.v1";
+  var CACHE_LIMIT = 600;
+  var MAX_CACHE_AGE = 90 * 24 * 60 * 60 * 1e3;
+  function rawGet4(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function rawSet4(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function loadCache() {
+    const stored = rawGet4(COVER_CACHE_KEY, "");
+    if (!stored) {
+      return {};
+    }
+    try {
+      const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function recentCachedUrl(entry) {
+    const url = normalizeCoverUrl(entry?.url);
+    const updatedAt = Number(entry?.updatedAt);
+    return url && Number.isFinite(updatedAt) && Date.now() - updatedAt < MAX_CACHE_AGE ? url : null;
+  }
+  function trimCache(cache) {
+    return Object.fromEntries(
+      Object.entries(cache).sort(
+        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
+      ).slice(0, CACHE_LIMIT)
+    );
+  }
+  function createCoverResolver() {
+    let cache = loadCache();
+    const pending = /* @__PURE__ */ new Map();
+    async function persistCover(subjectId) {
+      try {
+        const url = await fetchBangumiCover(subjectId);
+        if (!url) {
+          return null;
+        }
+        cache = trimCache({
+          ...cache,
+          [subjectId]: { url, updatedAt: Date.now() }
+        });
+        rawSet4(COVER_CACHE_KEY, JSON.stringify(cache));
+        return url;
+      } catch {
+        return null;
+      }
+    }
+    return function resolveCover(item) {
+      const directUrl = normalizeCoverUrl(item?.coverUrl) ?? normalizeCoverUrl(item?.images?.large) ?? normalizeCoverUrl(item?.images?.common);
+      if (directUrl) {
+        return Promise.resolve(directUrl);
+      }
+      const subjectId = String(item?.sites?.bangumi ?? "").trim();
+      if (!subjectId) {
+        return Promise.resolve(null);
+      }
+      const cachedUrl = recentCachedUrl(cache[subjectId]);
+      if (cachedUrl) {
+        return Promise.resolve(cachedUrl);
+      }
+      if (!pending.has(subjectId)) {
+        pending.set(
+          subjectId,
+          persistCover(subjectId).finally(() => pending.delete(subjectId))
+        );
+      }
+      return pending.get(subjectId);
+    };
+  }
+
+  // src/core/episode-cache.js
+  var EPISODE_CACHE_KEY = "bangumi-scout.episode-cache.v2";
+  var CACHE_LIMIT2 = 600;
+  var ENDED_CACHE_AGE = 30 * 24 * 60 * 60 * 1e3;
+  var ONGOING_CACHE_AGE = 30 * 60 * 1e3;
+  function defaultRawGet(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function defaultRawSet(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function isEndedItem(item, nowMs) {
+    const raw = String(item?.end ?? item?.season?.end ?? "").trim();
+    if (!raw) {
+      return false;
+    }
+    const endMs = Date.parse(raw);
+    return Number.isFinite(endMs) && endMs < nowMs;
+  }
+  function isUpcomingItem(item, nowMs) {
+    const raw = String(item?.begin ?? item?.season?.begin ?? "").trim();
+    if (!raw) {
+      return false;
+    }
+    const beginMs = Date.parse(raw);
+    return Number.isFinite(beginMs) && beginMs > nowMs;
+  }
+  function trimCache2(cache) {
+    return Object.fromEntries(
+      Object.entries(cache).sort(
+        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
+      ).slice(0, CACHE_LIMIT2)
+    );
+  }
+  function createEpisodeCountResolver(options = {}) {
+    const usingLegacyFetcher = Boolean(options.fetcher && !options.progressFetcher);
+    const fetcher = options.fetcher ?? fetchBangumiSubjectInfo;
+    const progressFetcher = options.progressFetcher ?? fetchBangumiEpisodeProgress;
+    const rawGet5 = options.storageGet ?? defaultRawGet;
+    const rawSet5 = options.storageSet ?? defaultRawSet;
+    const now = options.now ?? (() => Date.now());
+    function loadCache2() {
+      const stored = rawGet5(EPISODE_CACHE_KEY, "");
+      if (!stored) {
+        return {};
+      }
+      try {
+        const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+    let cache = loadCache2();
+    const pending = /* @__PURE__ */ new Map();
+    function buildEndedIndexResult(direct) {
+      return {
+        totalEpisodes: direct,
+        airedEpisodes: direct,
+        isCompleted: true,
+        source: "index",
+        airedSource: "index-ended",
+        cached: true
+      };
+    }
+    function readFreshEntry(subjectId, item, directTotal) {
+      const entry = cache[subjectId];
+      if (!entry || typeof entry !== "object") {
+        return null;
+      }
+      const updatedAt = Number(entry.updatedAt);
+      if (!Number.isFinite(updatedAt)) {
+        return null;
+      }
+      const nowMs = now();
+      const todayDateKey = formatLocalDateKey(nowMs);
+      const totalEpisodes = directTotal ?? sanitizeTotalEpisodes(entry.totalEpisodes);
+      const airedEpisodes = sanitizeWatchedEpisode(entry.airedEpisodes, null);
+      const ended = isEndedItem(item, nowMs);
+      const isCompleted = Boolean(
+        entry.isCompleted || totalEpisodes !== null && airedEpisodes !== null && airedEpisodes >= totalEpisodes || usingLegacyFetcher && totalEpisodes !== null && ended
+      );
+      if (isCompleted) {
+        if (nowMs - updatedAt >= ENDED_CACHE_AGE) {
+          return null;
+        }
+      } else {
+        if (!usingLegacyFetcher && entry.dateKey && entry.dateKey !== todayDateKey) {
+          return null;
+        }
+        if (nowMs - updatedAt >= ONGOING_CACHE_AGE) {
+          return null;
+        }
+      }
+      return {
+        totalEpisodes,
+        airedEpisodes: airedEpisodes ?? (ended && totalEpisodes !== null ? totalEpisodes : null),
+        isCompleted,
+        source: directTotal !== null ? "index" : totalEpisodes !== null ? "bangumi" : "empty",
+        airedSource: airedEpisodes !== null ? "bangumi" : ended && totalEpisodes !== null ? "index-ended" : "empty",
+        cached: true
+      };
+    }
+    function peek(item) {
+      const nowMs = now();
+      const direct = extractItemTotalEpisodes(item);
+      const ended = isEndedItem(item, nowMs);
+      if (direct !== null && ended) {
+        return buildEndedIndexResult(direct);
+      }
+      if (usingLegacyFetcher && direct !== null) {
+        return {
+          totalEpisodes: direct,
+          airedEpisodes: null,
+          isCompleted: false,
+          source: "index",
+          airedSource: "none",
+          cached: true
+        };
+      }
+      const subjectId = String(item?.sites?.bangumi ?? "").trim();
+      if (!subjectId) {
+        return {
+          totalEpisodes: direct,
+          airedEpisodes: isUpcomingItem(item, nowMs) ? 0 : null,
+          isCompleted: false,
+          source: direct !== null ? "index" : "none",
+          airedSource: "none",
+          cached: true
+        };
+      }
+      const fresh = readFreshEntry(subjectId, item, direct);
+      if (fresh) {
+        return fresh;
+      }
+      if (direct !== null) {
+        return {
+          totalEpisodes: direct,
+          airedEpisodes: null,
+          isCompleted: false,
+          source: "index",
+          airedSource: "idle",
+          cached: false
+        };
+      }
+      return null;
+    }
+    async function persistEpisodeProgress(subjectId, item, directTotal) {
+      const nowMs = now();
+      const todayDateKey = formatLocalDateKey(nowMs);
+      const ended = isEndedItem(item, nowMs);
+      const upcoming = isUpcomingItem(item, nowMs);
+      try {
+        const info = usingLegacyFetcher ? await fetcher(subjectId) : await progressFetcher(subjectId, {
+          now: nowMs,
+          fallbackTotalEpisodes: directTotal,
+          ended,
+          upcoming
+        });
+        const fetchedTotal = sanitizeTotalEpisodes(info?.totalEpisodes ?? info?.eps);
+        const totalEpisodes = directTotal ?? fetchedTotal;
+        const airedError = Boolean(info?.airedError);
+        const airedEpisodes = airedError ? null : sanitizeWatchedEpisode(info?.airedEpisodes, null);
+        const isCompleted = Boolean(
+          !airedError && (info?.isCompleted || totalEpisodes !== null && airedEpisodes !== null && airedEpisodes >= totalEpisodes)
+        );
+        if (!airedError) {
+          cache = trimCache2({
+            ...cache,
+            [subjectId]: {
+              totalEpisodes: fetchedTotal ?? totalEpisodes,
+              airedEpisodes,
+              isCompleted,
+              dateKey: info?.dateKey || todayDateKey,
+              updatedAt: nowMs
+            }
+          });
+          rawSet5(EPISODE_CACHE_KEY, JSON.stringify(cache));
+        }
+        return {
+          totalEpisodes,
+          airedEpisodes: airedEpisodes ?? (!airedError && ended && totalEpisodes !== null ? totalEpisodes : null),
+          isCompleted,
+          source: directTotal !== null ? "index" : totalEpisodes !== null ? "bangumi" : "empty",
+          airedSource: airedError ? "error" : airedEpisodes !== null ? "bangumi" : ended && totalEpisodes !== null ? "index-ended" : "empty",
+          cached: false
+        };
+      } catch {
+        return {
+          totalEpisodes: directTotal,
+          airedEpisodes: null,
+          isCompleted: false,
+          source: directTotal !== null ? "index" : "error",
+          airedSource: "error",
+          cached: false
+        };
+      }
+    }
+    function resolveEpisodeCount(item, resolveOptions = {}) {
+      const nowMs = now();
+      const direct = extractItemTotalEpisodes(item);
+      const ended = isEndedItem(item, nowMs);
+      if (direct !== null && ended) {
+        return Promise.resolve(buildEndedIndexResult(direct));
+      }
+      if (usingLegacyFetcher && direct !== null) {
+        return Promise.resolve({
+          totalEpisodes: direct,
+          airedEpisodes: null,
+          isCompleted: false,
+          source: "index",
+          airedSource: "none",
+          cached: true
+        });
+      }
+      const subjectId = String(item?.sites?.bangumi ?? "").trim();
+      if (!subjectId) {
+        return Promise.resolve({
+          totalEpisodes: direct,
+          airedEpisodes: isUpcomingItem(item, nowMs) ? 0 : null,
+          isCompleted: false,
+          source: direct !== null ? "index" : "none",
+          airedSource: "none",
+          cached: true
+        });
+      }
+      if (!resolveOptions.force) {
+        const cached = readFreshEntry(subjectId, item, direct);
+        if (cached) {
+          return Promise.resolve(cached);
+        }
+      }
+      const pendingKey = resolveOptions.force ? `${subjectId}:force` : subjectId;
+      if (!pending.has(pendingKey)) {
+        pending.set(
+          pendingKey,
+          persistEpisodeProgress(subjectId, item, direct).finally(
+            () => pending.delete(pendingKey)
+          )
+        );
+      }
+      return pending.get(pendingKey);
+    }
+    resolveEpisodeCount.peek = peek;
+    return resolveEpisodeCount;
+  }
+
+  // src/core/manga-cache.js
+  var MANGA_CACHE_KEY = "bangumi-scout.manga-source-cache.v1";
+  var CACHE_LIMIT3 = 400;
+  var FINISHED_CACHE_AGE = 14 * 24 * 60 * 60 * 1e3;
+  var DEFAULT_CACHE_AGE = 24 * 60 * 60 * 1e3;
+  var INCONCLUSIVE_MEMORY_AGE = 10 * 60 * 1e3;
+  function defaultRawGet2(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function defaultRawSet2(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function trimCache3(cache) {
+    return Object.fromEntries(
+      Object.entries(cache).sort(
+        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
+      ).slice(0, CACHE_LIMIT3)
+    );
+  }
+  function buildMangaCacheKey(item) {
+    const sites = item?.sites ?? item?.externalIds ?? {};
+    const bangumiId = parsePositiveInt(sites.bangumi ?? item?.bangumiId);
+    const anilistId = parsePositiveInt(
+      sites.anilist ?? sites.aniList ?? item?.anilistId
+    );
+    const malId = parsePositiveInt(sites.mal ?? item?.malId);
+    if (bangumiId === null && anilistId === null && malId === null) {
+      return null;
+    }
+    return `bgm:${bangumiId ?? ""}|al:${anilistId ?? ""}|mal:${malId ?? ""}`;
+  }
+  function defaultResolver(item) {
+    return resolveMangaSourceResult(item, {
+      requestJson,
+      bangumiHeaders: {
+        "User-Agent": "anime-index-userscript/0.5"
+      },
+      timeout: 9e3
+    });
+  }
+  function createMangaSourceResolver(options = {}) {
+    const fetcher = options.fetcher ?? defaultResolver;
+    const rawGet5 = options.storageGet ?? defaultRawGet2;
+    const rawSet5 = options.storageSet ?? defaultRawSet2;
+    const now = options.now ?? (() => Date.now());
+    function loadCache2() {
+      const stored = rawGet5(MANGA_CACHE_KEY, "");
+      if (!stored) {
+        return {};
+      }
+      try {
+        const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+    let cache = loadCache2();
+    const inconclusiveAt = /* @__PURE__ */ new Map();
+    const pending = /* @__PURE__ */ new Map();
+    function persistCache() {
+      cache = trimCache3(cache);
+      rawSet5(MANGA_CACHE_KEY, JSON.stringify(cache));
+    }
+    function readFreshEntry(key) {
+      const nowMs = now();
+      const entry = cache[key];
+      if (entry && typeof entry === "object") {
+        const updatedAt = Number(entry.updatedAt);
+        if (Number.isFinite(updatedAt)) {
+          const info = hasDisplayableMangaInfo(entry.info) ? entry.info : null;
+          const maxAge = info && info.status === "FINISHED" && parsePositiveInt(info.chapters) !== null ? FINISHED_CACHE_AGE : DEFAULT_CACHE_AGE;
+          if (nowMs - updatedAt < maxAge) {
+            return { hit: true, info };
+          }
+        }
+      }
+      const failedAt = inconclusiveAt.get(key);
+      if (failedAt !== void 0 && nowMs - failedAt < INCONCLUSIVE_MEMORY_AGE) {
+        return { hit: true, info: null };
+      }
+      return { hit: false, info: null };
+    }
+    async function resolve(item) {
+      const key = buildMangaCacheKey(item);
+      if (!key) {
+        return null;
+      }
+      const fresh = readFreshEntry(key);
+      if (fresh.hit) {
+        return fresh.info;
+      }
+      if (pending.has(key)) {
+        return pending.get(key);
+      }
+      const request = Promise.resolve().then(() => fetcher(item)).then((raw) => {
+        const result = raw && typeof raw === "object" && "conclusive" in raw ? raw : { info: raw ?? null, conclusive: true };
+        const info = hasDisplayableMangaInfo(result.info) ? result.info : null;
+        const timestamp2 = now();
+        if (info || result.conclusive) {
+          inconclusiveAt.delete(key);
+          cache[key] = { info, updatedAt: timestamp2 };
+          persistCache();
+        } else {
+          inconclusiveAt.set(key, timestamp2);
+        }
+        return info;
+      }).catch(() => {
+        inconclusiveAt.set(key, now());
+        return null;
+      }).finally(() => {
+        pending.delete(key);
+      });
+      pending.set(key, request);
+      return request;
+    }
+    resolve.peek = (item) => {
+      const key = buildMangaCacheKey(item);
+      if (!key) {
+        return { hit: true, info: null };
+      }
+      return readFreshEntry(key);
+    };
+    return resolve;
+  }
+
+  // ../scripts/review-lexicon-data.mjs
+  var BANGUMI_API_BASE2 = "https://api.bgm.tv/v0";
+  var LEXICON_CATEGORIES = Object.freeze([
+    Object.freeze({ id: "all", label: "全部" }),
+    Object.freeze({ id: "characters", label: "角色" }),
+    Object.freeze({ id: "actors", label: "声优" }),
+    Object.freeze({ id: "staff", label: "制作" }),
+    Object.freeze({ id: "tags", label: "标签" }),
+    Object.freeze({ id: "dimensions", label: "维度" }),
+    Object.freeze({ id: "summary", label: "简介" })
+  ]);
+  var ALL_TAB_LIMITS = Object.freeze({
+    characters: 6,
+    actors: 6,
+    staff: 5,
+    tags: 6,
+    dimensions: 8
+  });
+  var CATEGORY_INITIAL_LIMIT = 20;
+  var DEFAULT_REVIEW_DIMENSIONS = Object.freeze([
+    "剧情",
+    "世界观",
+    "人物塑造",
+    "感情线",
+    "节奏",
+    "作画",
+    "分镜",
+    "演出",
+    "音乐",
+    "配乐",
+    "配音",
+    "氛围感",
+    "伏笔",
+    "转折",
+    "高潮",
+    "结局",
+    "收尾",
+    "OP/ED",
+    "台词",
+    "制作精良"
+  ]);
+  var CHARACTER_RELATION_PRIORITY = /* @__PURE__ */ new Map([
+    ["主角", 1],
+    ["配角", 2],
+    ["客串", 3],
+    ["闲角", 4],
+    ["旁白", 5]
+  ]);
+  var STAFF_ROLE_PRIORITY = /* @__PURE__ */ new Map([
+    ["原作", 1],
+    ["总导演", 2],
+    ["总监督", 2],
+    ["总監督", 2],
+    ["导演", 3],
+    ["监督", 3],
+    ["監督", 3],
+    ["系列构成", 4],
+    ["系列構成", 4],
+    ["人物设定", 5],
+    ["人物設定", 5],
+    ["角色设计", 5],
+    ["角色設計", 5],
+    ["音乐", 6],
+    ["音樂", 6],
+    ["动画制作", 7],
+    ["動畫製作", 7],
+    ["人物原案", 8],
+    ["角色原案", 8],
+    ["脚本", 10],
+    ["剧本", 10],
+    ["劇本", 10],
+    ["分镜", 11],
+    ["分鏡", 11],
+    ["演出", 12],
+    ["总作画监督", 13],
+    ["美术监督", 14],
+    ["美術監督", 14],
+    ["音响监督", 15],
+    ["音響監督", 15],
+    ["摄影监督", 16],
+    ["色彩设计", 17]
+  ]);
+  var NOISE_TAGS = new Set(
+    [
+      "tv",
+      "tva",
+      "web",
+      "ova",
+      "oad",
+      "sp",
+      "movie",
+      "剧场版",
+      "劇場版",
+      "剧场",
+      "电影",
+      "番剧",
+      "新番",
+      "动画",
+      "動畫",
+      "动漫",
+      "日本",
+      "日本动画",
+      "日漫",
+      "国产",
+      "国漫",
+      "中国",
+      "中国动画",
+      "欧美",
+      "美国",
+      "泡面番",
+      "短片",
+      "连载",
+      "完结",
+      "特典",
+      "未确定"
+    ].map((tag) => normalizeLexiconKey(tag))
+  );
+  var MAX_STORED_CHARACTERS = 60;
+  var MAX_STORED_ACTORS = 60;
+  var MAX_STORED_STAFF = 40;
+  var MAX_STORED_TAGS = 40;
+  var MAX_ACTOR_CHARACTERS = 3;
+  function parsePositiveInt2(value) {
+    if (typeof value === "number") {
+      return Number.isInteger(value) && value > 0 ? value : null;
+    }
+    const text = String(value ?? "").trim();
+    if (!/^\d+$/u.test(text)) {
+      return null;
+    }
+    const parsed = Number.parseInt(text, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  function cleanLexiconText(value) {
+    return String(value ?? "").replace(/\s+/gu, " ").trim();
+  }
+  function cleanLexiconSummary(value) {
+    return String(value ?? "").replace(/\r\n?/gu, "\n").split("\n").map((line) => line.replace(/[ \t]+$/gu, "")).join("\n").replace(/\n{3,}/gu, "\n\n").trim();
+  }
+  function normalizeLexiconKey(value) {
+    return cleanLexiconText(value).toLowerCase().replace(/[\s·・•．.、,，:：;；/／()（）「」『』【】[\]'"“”‘’\-—–]+/gu, "");
+  }
+  function containsJapaneseKana(text) {
+    return /[\u3040-\u309f\u30a0-\u30ff\uff66-\uff9f]/u.test(String(text ?? ""));
+  }
+  function isPureLatinName(text) {
+    const cleaned = cleanLexiconText(text);
+    return Boolean(cleaned) && /^[A-Za-z0-9\s.'\-]+$/u.test(cleaned);
+  }
+  function extractInfoboxSimplifiedName(infobox) {
+    if (!Array.isArray(infobox)) {
+      return "";
+    }
+    for (const preferredKey of ["简体中文名", "中文名"]) {
+      const matched = infobox.find(
+        (entry) => cleanLexiconText(entry?.key) === preferredKey
+      );
+      if (!matched) {
+        continue;
+      }
+      if (typeof matched.value === "string") {
+        const cleaned = cleanLexiconText(matched.value);
+        if (cleaned) {
+          return cleaned;
+        }
+      } else if (Array.isArray(matched.value)) {
+        for (const item of matched.value) {
+          const cleaned = cleanLexiconText(item?.v ?? item);
+          if (cleaned) {
+            return cleaned;
+          }
+        }
+      }
+    }
+    return "";
+  }
+  function parseBilibiliCreditsText(text) {
+    const raw = String(text ?? "").replace(/\r\n?/gu, "\n");
+    const rows = [];
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const separatorIndex = trimmed.search(/[：:]/u);
+      if (separatorIndex <= 0) {
+        continue;
+      }
+      const label = cleanLexiconText(trimmed.slice(0, separatorIndex));
+      const value = cleanLexiconText(trimmed.slice(separatorIndex + 1));
+      if (!label || !value) {
+        continue;
+      }
+      const values = value.split(/[、，,/／]+/u).map(cleanLexiconText).filter(Boolean);
+      if (values.length === 0) {
+        continue;
+      }
+      rows.push({ label, value, values });
+    }
+    return rows;
+  }
+  function resolveEntityChineseName(entity) {
+    const direct = cleanLexiconText(entity?.name_cn ?? entity?.nameCn);
+    if (direct) {
+      return direct;
+    }
+    return extractInfoboxSimplifiedName(entity?.infobox);
+  }
+  function extractStaffEntries(persons, bilibiliStaffText = "") {
+    const merged = /* @__PURE__ */ new Map();
+    let order = 0;
+    const upsertPerson = ({ key, text, original, role, priority }) => {
+      const cleanedText = cleanLexiconText(text);
+      if (!cleanedText) {
+        return;
+      }
+      const cleanedOriginal = original && normalizeLexiconKey(original) !== normalizeLexiconKey(cleanedText) ? cleanLexiconText(original) : "";
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, {
+          text: cleanedText,
+          original: cleanedOriginal,
+          roles: [{ role, priority }],
+          bestPriority: priority,
+          order: order++
+        });
+        return;
+      }
+      if (!existing.original && cleanedOriginal) {
+        existing.original = cleanedOriginal;
+      }
+      if (!existing.roles.some((item) => item.role === role)) {
+        existing.roles.push({ role, priority });
+      }
+      if (priority < existing.bestPriority) {
+        existing.bestPriority = priority;
+      }
+    };
+    if (Array.isArray(persons)) {
+      for (const person of persons) {
+        const role = cleanLexiconText(person?.relation);
+        const priority = STAFF_ROLE_PRIORITY.get(role);
+        if (priority === void 0) {
+          continue;
+        }
+        const rawName = cleanLexiconText(person?.name);
+        const zhName = resolveEntityChineseName(person);
+        const displayName = zhName || rawName;
+        if (!displayName) {
+          continue;
+        }
+        const personId = parsePositiveInt2(person?.id);
+        const key = personId !== null ? `id:${personId}` : `name:${normalizeLexiconKey(displayName)}`;
+        upsertPerson({
+          key,
+          text: displayName,
+          original: rawName,
+          role,
+          priority
+        });
+      }
+    }
+    if (merged.size === 0 && bilibiliStaffText) {
+      for (const row of parseBilibiliCreditsText(bilibiliStaffText)) {
+        const priority = STAFF_ROLE_PRIORITY.get(row.label);
+        if (priority === void 0) {
+          continue;
+        }
+        for (const name of row.values) {
+          const normalized = normalizeLexiconKey(name);
+          if (!normalized) {
+            continue;
+          }
+          upsertPerson({
+            key: `name:${normalized}`,
+            text: name,
+            original: "",
+            role: row.label,
+            priority
+          });
+        }
+      }
+    }
+    return [...merged.values()].sort((left, right) => {
+      if (left.bestPriority !== right.bestPriority) {
+        return left.bestPriority - right.bestPriority;
+      }
+      if (right.roles.length !== left.roles.length) {
+        return right.roles.length - left.roles.length;
+      }
+      return left.order - right.order;
+    }).slice(0, MAX_STORED_STAFF).map((entry) => ({
+      text: entry.text,
+      original: entry.original,
+      roles: entry.roles.sort((left, right) => left.priority - right.priority).map((item) => item.role)
+    }));
+  }
+  function buildBilibiliActorIndex(bilibiliActorsText) {
+    const rows = parseBilibiliCreditsText(bilibiliActorsText);
+    const byCharKey = /* @__PURE__ */ new Map();
+    const byActorKey = /* @__PURE__ */ new Map();
+    for (const row of rows) {
+      const charName = row.label;
+      const actorName = row.values[0] ?? "";
+      const charKey = normalizeLexiconKey(charName);
+      const actorKey = normalizeLexiconKey(actorName);
+      if (charKey && !byCharKey.has(charKey)) {
+        byCharKey.set(charKey, { character: charName, actor: actorName });
+      }
+      if (actorKey) {
+        const list = byActorKey.get(actorKey) ?? [];
+        list.push({ character: charName, actor: actorName });
+        byActorKey.set(actorKey, list);
+      }
+    }
+    return { rows, byCharKey, byActorKey };
+  }
+  function buildActorEntriesFromCharacters(characterRecords) {
+    const actorMap = /* @__PURE__ */ new Map();
+    for (const record of characterRecords) {
+      for (const actor of record.actors) {
+        const existing = actorMap.get(actor.key);
+        if (!existing) {
+          actorMap.set(actor.key, {
+            text: actor.text,
+            original: actor.original,
+            characters: record.text ? [record.text] : []
+          });
+          continue;
+        }
+        if (record.text && existing.characters.length < MAX_ACTOR_CHARACTERS && !existing.characters.includes(record.text)) {
+          existing.characters.push(record.text);
+        }
+      }
+    }
+    return [...actorMap.values()].slice(0, MAX_STORED_ACTORS);
+  }
+  function extractCharacterAndActorEntries(characters, bilibiliActorsText = "") {
+    const bili = buildBilibiliActorIndex(bilibiliActorsText);
+    const internalRecords = [];
+    const seenCharKeys = /* @__PURE__ */ new Set();
+    if (Array.isArray(characters) && characters.length > 0) {
+      const sorted = characters.map((entry, index) => {
+        const role = cleanLexiconText(entry?.relation);
+        return {
+          entry,
+          role,
+          priority: CHARACTER_RELATION_PRIORITY.get(role) ?? 6,
+          index
+        };
+      }).sort((left, right) => {
+        if (left.priority !== right.priority) {
+          return left.priority - right.priority;
+        }
+        return left.index - right.index;
+      });
+      const bangumiActorCounts = /* @__PURE__ */ new Map();
+      for (const { entry } of sorted) {
+        const firstActor = Array.isArray(entry?.actors) ? entry.actors[0] : null;
+        const actorName = cleanLexiconText(
+          resolveEntityChineseName(firstActor) || firstActor?.name
+        );
+        const actorKey = normalizeLexiconKey(actorName);
+        if (actorKey) {
+          bangumiActorCounts.set(
+            actorKey,
+            (bangumiActorCounts.get(actorKey) ?? 0) + 1
+          );
+        }
+      }
+      for (const { entry, role, priority } of sorted) {
+        const id = parsePositiveInt2(entry?.id);
+        const rawName = cleanLexiconText(entry?.name);
+        const directZh = resolveEntityChineseName(entry);
+        const baseName = directZh || rawName;
+        if (!baseName) {
+          continue;
+        }
+        const dedupeKey2 = id !== null ? `id:${id}` : `name:${normalizeLexiconKey(baseName)}`;
+        if (seenCharKeys.has(dedupeKey2)) {
+          continue;
+        }
+        seenCharKeys.add(dedupeKey2);
+        const rawActors = Array.isArray(entry?.actors) ? entry.actors : [];
+        const parsedActors = [];
+        const seenEntryActors = /* @__PURE__ */ new Set();
+        for (const actor of rawActors) {
+          const actorRawName = cleanLexiconText(actor?.name);
+          const actorZhName = resolveEntityChineseName(actor);
+          const actorText = actorZhName || actorRawName;
+          if (!actorText) {
+            continue;
+          }
+          const actorId = parsePositiveInt2(actor?.id);
+          const actorKey = actorId !== null ? `id:${actorId}` : `name:${normalizeLexiconKey(actorText)}`;
+          if (seenEntryActors.has(actorKey)) {
+            continue;
+          }
+          seenEntryActors.add(actorKey);
+          parsedActors.push({
+            key: actorKey,
+            text: actorText,
+            original: actorRawName && normalizeLexiconKey(actorRawName) !== normalizeLexiconKey(actorText) ? actorRawName : ""
+          });
+        }
+        let matchedZh = directZh;
+        if (!matchedZh) {
+          const byChar = bili.byCharKey.get(normalizeLexiconKey(rawName));
+          if (byChar?.character) {
+            matchedZh = byChar.character;
+          } else if (parsedActors.length > 0) {
+            const primaryActorKey = normalizeLexiconKey(parsedActors[0].text);
+            const biliMatches = bili.byActorKey.get(primaryActorKey);
+            if (biliMatches?.length === 1 && bangumiActorCounts.get(primaryActorKey) === 1) {
+              matchedZh = biliMatches[0].character;
+            }
+          }
+        }
+        const displayName = matchedZh || rawName;
+        const original = rawName && normalizeLexiconKey(rawName) !== normalizeLexiconKey(displayName) ? rawName : "";
+        const needsChineseLookup = id !== null && !matchedZh && priority <= 2 && (containsJapaneseKana(displayName) || isPureLatinName(displayName));
+        internalRecords.push({
+          id,
+          text: displayName,
+          original,
+          role,
+          priority,
+          actors: parsedActors,
+          needsChineseLookup
+        });
+      }
+    } else if (bili.rows.length > 0) {
+      for (const row of bili.rows) {
+        const charKey = normalizeLexiconKey(row.label);
+        if (!charKey || seenCharKeys.has(`name:${charKey}`)) {
+          continue;
+        }
+        seenCharKeys.add(`name:${charKey}`);
+        const actors = row.values.map((actorName) => {
+          const actorKey = normalizeLexiconKey(actorName);
+          return actorKey ? { key: `name:${actorKey}`, text: actorName, original: "" } : null;
+        }).filter(Boolean);
+        internalRecords.push({
+          id: null,
+          text: row.label,
+          original: "",
+          role: "",
+          priority: 6,
+          actors,
+          needsChineseLookup: false
+        });
+      }
+    }
+    return {
+      internalRecords,
+      characters: internalRecords.slice(0, MAX_STORED_CHARACTERS).map((record) => ({
+        text: record.text,
+        original: record.original,
+        role: record.role,
+        actor: record.actors[0]?.text ?? ""
+      })),
+      actors: buildActorEntriesFromCharacters(internalRecords)
+    };
+  }
+  function isNoiseTag(tag, excludedKeys) {
+    const cleaned = cleanLexiconText(tag);
+    if (!cleaned || cleaned.length > 24) {
+      return true;
+    }
+    if (/^\d+$/u.test(cleaned)) {
+      return true;
+    }
+    if (/^(19|20)\d{2}(年(\d{1,2}月|[春夏秋冬])?)?$/u.test(cleaned)) {
+      return true;
+    }
+    if (/^\d{1,2}月(新番|番)?$/u.test(cleaned)) {
+      return true;
+    }
+    const key = normalizeLexiconKey(cleaned);
+    if (!key || NOISE_TAGS.has(key) || excludedKeys.has(key)) {
+      return true;
+    }
+    return false;
+  }
+  function filterSubjectTags(subject, options = {}) {
+    const excludedKeys = /* @__PURE__ */ new Set();
+    for (const raw of [
+      ...options.excludeTitles ?? [],
+      ...options.excludeNames ?? []
+    ]) {
+      const key = normalizeLexiconKey(raw);
+      if (key) {
+        excludedKeys.add(key);
+      }
+    }
+    const candidates = [];
+    if (Array.isArray(subject?.tags)) {
+      const sortedTags = [...subject.tags].sort(
+        (left, right) => Number(right?.count ?? 0) - Number(left?.count ?? 0)
+      );
+      for (const tag of sortedTags) {
+        const text = cleanLexiconText(tag?.name ?? tag);
+        const count = Number.isFinite(Number(tag?.count)) ? Math.max(0, Math.round(Number(tag.count))) : 0;
+        if (text) {
+          candidates.push({ text, count });
+        }
+      }
+    }
+    if (Array.isArray(subject?.meta_tags)) {
+      for (const tag of subject.meta_tags) {
+        const text = cleanLexiconText(tag);
+        if (text) {
+          candidates.push({ text, count: 0 });
+        }
+      }
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const result = [];
+    for (const candidate of candidates) {
+      if (isNoiseTag(candidate.text, excludedKeys)) {
+        continue;
+      }
+      const key = normalizeLexiconKey(candidate.text);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      result.push(candidate);
+      if (result.length >= MAX_STORED_TAGS) {
+        break;
+      }
+    }
+    return result;
+  }
+  function hasReviewLexiconData(info) {
+    if (!info || typeof info !== "object") {
+      return false;
+    }
+    return Array.isArray(info.characters) && info.characters.length > 0 || Array.isArray(info.actors) && info.actors.length > 0 || Array.isArray(info.staff) && info.staff.length > 0 || Array.isArray(info.tags) && info.tags.length > 0 || Boolean(cleanLexiconSummary(info.summary));
+  }
+  function insertLexiconTerm(currentText, term, range = null) {
+    const base = String(currentText ?? "");
+    const snippet = String(term ?? "");
+    const fallbackPos = base.length;
+    const rawStart = Number.isInteger(range?.start) ? range.start : fallbackPos;
+    const rawEnd = Number.isInteger(range?.end) ? range.end : rawStart;
+    const clampedStart = Math.max(0, Math.min(base.length, rawStart));
+    const clampedEnd = Math.max(0, Math.min(base.length, rawEnd));
+    const start = Math.min(clampedStart, clampedEnd);
+    const end = Math.max(clampedStart, clampedEnd);
+    return {
+      value: `${base.slice(0, start)}${snippet}${base.slice(end)}`,
+      cursor: start + snippet.length
+    };
+  }
+  function matchesLexiconFilter(entry, query) {
+    const needle = cleanLexiconText(query).toLowerCase();
+    if (!needle) {
+      return true;
+    }
+    const haystack = [
+      entry?.text,
+      entry?.original,
+      entry?.role,
+      entry?.actor,
+      ...Array.isArray(entry?.characters) ? entry.characters : [],
+      ...Array.isArray(entry?.roles) ? entry.roles : []
+    ].filter(Boolean).join(" ").toLowerCase();
+    return haystack.includes(needle);
+  }
+  function formatLexiconEntryTooltip(entry, category) {
+    const parts = [];
+    if (entry?.original) {
+      parts.push(`原名：${entry.original}`);
+    }
+    if (category === "characters") {
+      if (entry?.role) {
+        parts.push(entry.role);
+      }
+      if (entry?.actor) {
+        parts.push(`CV：${entry.actor}`);
+      }
+    } else if (category === "actors") {
+      if (Array.isArray(entry?.characters) && entry.characters.length > 0) {
+        parts.push(`配音：${entry.characters.join(" / ")}`);
+      }
+    } else if (category === "staff") {
+      if (Array.isArray(entry?.roles) && entry.roles.length > 0) {
+        parts.push(entry.roles.join(" / "));
+      }
+    } else if (category === "tags") {
+      if (Number(entry?.count) > 0) {
+        parts.push(`${entry.count} 人标记`);
+      }
+    } else if (category === "dimensions") {
+      parts.push("常用评价维度");
+    }
+    const detail = parts.join(" · ");
+    const hint = "点击插入，Alt+点击复制";
+    return detail ? `${detail}（${hint}）` : hint;
+  }
+  async function mapWithConcurrency(items, concurrency, worker) {
+    if (items.length === 0) {
+      return;
+    }
+    const limit = Math.max(1, Math.min(concurrency, items.length));
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: limit }, async () => {
+        while (cursor < items.length) {
+          const index = cursor++;
+          await worker(items[index], index);
+        }
+      })
+    );
+  }
+  function isNotFoundError(reason) {
+    return Number(reason?.status) === 404;
+  }
+  async function resolveReviewLexicon(item, options = {}) {
+    const requestJson2 = options.requestJson;
+    const bangumiHeaders = {
+      Accept: "application/json",
+      ...options.bangumiHeaders ?? {}
+    };
+    const timeout = Number(options.timeout) || 9e3;
+    const maxCharacterDetailLookups = options.maxCharacterDetailLookups === void 0 ? 8 : Math.max(0, Number(options.maxCharacterDetailLookups) || 0);
+    const characterDetailConcurrency = Math.max(1, Number(options.characterDetailConcurrency) || 3);
+    const fallbackSummary = cleanLexiconSummary(options.fallbackSummary);
+    const bilibiliActorsText = String(options.bilibiliActorsText ?? "");
+    const bilibiliStaffText = String(options.bilibiliStaffText ?? "");
+    const sites = item?.sites ?? item?.externalIds ?? {};
+    const bangumiId = parsePositiveInt2(sites.bangumi ?? item?.bangumiId);
+    const excludeTitles = [
+      item?.title,
+      item?.titleZh,
+      item?.titleNative,
+      item?.name,
+      item?.name_cn,
+      ...Array.isArray(item?.aliases) ? item.aliases : [],
+      ...Array.isArray(item?.names) ? item.names : [],
+      ...Array.isArray(options.extraTitles) ? options.extraTitles : []
+    ].filter(Boolean);
+    if (bangumiId === null || typeof requestJson2 !== "function") {
+      const staff2 = extractStaffEntries([], bilibiliStaffText);
+      const { characters: characters2, actors: actors2 } = extractCharacterAndActorEntries(
+        [],
+        bilibiliActorsText
+      );
+      const info2 = {
+        bangumiId,
+        source: "bilibili",
+        summary: fallbackSummary,
+        characters: characters2,
+        actors: actors2,
+        staff: staff2,
+        tags: []
+      };
+      return {
+        info: hasReviewLexiconData(info2) ? info2 : null,
+        conclusive: false,
+        partial: false
+      };
+    }
+    const fetchBangumi = (path) => requestJson2(`${BANGUMI_API_BASE2}${path}`, {
+      timeout,
+      headers: bangumiHeaders
+    });
+    const [subjectResult, charactersResult, personsResult] = await Promise.allSettled([
+      fetchBangumi(`/subjects/${bangumiId}`),
+      fetchBangumi(`/subjects/${bangumiId}/characters`),
+      fetchBangumi(`/subjects/${bangumiId}/persons`)
+    ]);
+    const settled = [subjectResult, charactersResult, personsResult];
+    const anyFulfilled = settled.some((entry) => entry.status === "fulfilled");
+    const rejected = settled.filter((entry) => entry.status === "rejected");
+    const allNotFound = rejected.length === settled.length && rejected.every((entry) => isNotFoundError(entry.reason));
+    const hasTransientError = rejected.some(
+      (entry) => !isNotFoundError(entry.reason)
+    );
+    const subject = subjectResult.status === "fulfilled" ? subjectResult.value : null;
+    const rawCharacters = charactersResult.status === "fulfilled" && Array.isArray(charactersResult.value) ? charactersResult.value : [];
+    const rawPersons = personsResult.status === "fulfilled" && Array.isArray(personsResult.value) ? personsResult.value : [];
+    if (subject) {
+      excludeTitles.push(
+        subject.name,
+        subject.name_cn,
+        extractInfoboxSimplifiedName(subject.infobox)
+      );
+    }
+    const staff = extractStaffEntries(rawPersons, bilibiliStaffText);
+    const extracted = extractCharacterAndActorEntries(
+      rawCharacters,
+      bilibiliActorsText
+    );
+    const lookupTargets = extracted.internalRecords.filter((record) => record.needsChineseLookup).slice(0, maxCharacterDetailLookups);
+    await mapWithConcurrency(
+      lookupTargets,
+      characterDetailConcurrency,
+      async (record) => {
+        try {
+          const detail = await fetchBangumi(`/characters/${record.id}`);
+          const zhName = resolveEntityChineseName(detail);
+          if (zhName && normalizeLexiconKey(zhName) !== normalizeLexiconKey(record.text)) {
+            record.original = record.original || record.text;
+            record.text = zhName;
+          }
+        } catch {
+        }
+      }
+    );
+    const characters = extracted.internalRecords.slice(0, MAX_STORED_CHARACTERS).map((record) => ({
+      text: record.text,
+      original: record.original,
+      role: record.role,
+      actor: record.actors[0]?.text ?? ""
+    }));
+    const actors = buildActorEntriesFromCharacters(extracted.internalRecords);
+    const staffNames = staff.flatMap((entry) => [entry.text, entry.original]);
+    const tags = subject ? filterSubjectTags(subject, {
+      excludeTitles,
+      excludeNames: staffNames
+    }) : [];
+    const summary = cleanLexiconSummary(subject?.summary) || fallbackSummary;
+    const info = {
+      bangumiId,
+      source: anyFulfilled ? "bangumi" : "bilibili",
+      summary,
+      characters,
+      actors,
+      staff,
+      tags
+    };
+    return {
+      info: hasReviewLexiconData(info) ? info : null,
+      conclusive: anyFulfilled && !hasTransientError || allNotFound,
+      partial: anyFulfilled && hasTransientError
+    };
+  }
+
+  // src/core/review-lexicon-cache.js
+  var REVIEW_LEXICON_CACHE_KEY = "bangumi-scout.review-lexicon-cache.v1";
+  var CACHE_LIMIT4 = 250;
+  var DEFAULT_CACHE_AGE2 = 30 * 24 * 60 * 60 * 1e3;
+  var SOFT_MEMORY_AGE = 10 * 60 * 1e3;
+  var BANGUMI_USER_AGENT2 = "anime-index-userscript/0.8.4";
+  function defaultRawGet3(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function defaultRawSet3(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function trimCache4(cache, limit) {
+    return Object.fromEntries(
+      Object.entries(cache).sort(
+        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
+      ).slice(0, limit)
+    );
+  }
+  function buildReviewLexiconCacheKey(item) {
+    const sites = item?.sites ?? item?.externalIds ?? {};
+    const bangumiId = parsePositiveInt2(sites.bangumi ?? item?.bangumiId);
+    return bangumiId !== null ? `bgm:${bangumiId}` : null;
+  }
+  function defaultFetcher(item, context = {}) {
+    return resolveReviewLexicon(item, {
+      requestJson,
+      bangumiHeaders: {
+        "User-Agent": BANGUMI_USER_AGENT2
+      },
+      timeout: 9e3,
+      fallbackSummary: context.fallbackSummary,
+      bilibiliActorsText: context.bilibiliActorsText,
+      bilibiliStaffText: context.bilibiliStaffText,
+      extraTitles: context.extraTitles
+    });
+  }
+  function createReviewLexiconResolver(options = {}) {
+    const fetcher = options.fetcher ?? defaultFetcher;
+    const rawGet5 = options.storageGet ?? defaultRawGet3;
+    const rawSet5 = options.storageSet ?? defaultRawSet3;
+    const now = options.now ?? (() => Date.now());
+    const cacheLimit = Number(options.cacheLimit) || CACHE_LIMIT4;
+    function loadCache2() {
+      const stored = rawGet5(REVIEW_LEXICON_CACHE_KEY, "");
+      if (!stored) {
+        return {};
+      }
+      try {
+        const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+    let cache = loadCache2();
+    const softMemory = /* @__PURE__ */ new Map();
+    const pending = /* @__PURE__ */ new Map();
+    function persistCache() {
+      cache = trimCache4(cache, cacheLimit);
+      rawSet5(REVIEW_LEXICON_CACHE_KEY, JSON.stringify(cache));
+    }
+    function readFreshEntry(key) {
+      const nowMs = now();
+      const entry = cache[key];
+      if (entry && typeof entry === "object") {
+        const updatedAt = Number(entry.updatedAt);
+        if (Number.isFinite(updatedAt) && nowMs - updatedAt < DEFAULT_CACHE_AGE2) {
+          return {
+            hit: true,
+            info: hasReviewLexiconData(entry.info) ? entry.info : null,
+            partial: false,
+            fromCache: true
+          };
+        }
+      }
+      const transient = softMemory.get(key);
+      if (transient && nowMs - transient.updatedAt < SOFT_MEMORY_AGE) {
+        return {
+          hit: true,
+          info: hasReviewLexiconData(transient.info) ? transient.info : null,
+          partial: Boolean(transient.partial),
+          fromCache: true
+        };
+      }
+      return { hit: false, info: null, partial: false, fromCache: false };
+    }
+    async function resolve(item, callOptions = {}) {
+      const force = Boolean(callOptions.force);
+      const key = buildReviewLexiconCacheKey(item);
+      if (!key) {
+        try {
+          const raw = await fetcher(item, callOptions);
+          const info = hasReviewLexiconData(raw?.info ?? raw) ? raw?.info ?? raw : null;
+          return { info, partial: false, fromCache: false, failed: false };
+        } catch {
+          return { info: null, partial: false, fromCache: false, failed: true };
+        }
+      }
+      if (!force) {
+        const fresh = readFreshEntry(key);
+        if (fresh.hit) {
+          return {
+            info: fresh.info,
+            partial: fresh.partial,
+            fromCache: true,
+            failed: false
+          };
+        }
+        if (pending.has(key)) {
+          return pending.get(key);
+        }
+      } else {
+        softMemory.delete(key);
+        if (pending.has(key)) {
+          return pending.get(key);
+        }
+      }
+      const request = Promise.resolve().then(() => fetcher(item, callOptions)).then((raw) => {
+        const result = raw && typeof raw === "object" && "conclusive" in raw ? raw : { info: raw ?? null, conclusive: true, partial: false };
+        const info = hasReviewLexiconData(result.info) ? result.info : null;
+        const partial = Boolean(result.partial && info);
+        const timestamp2 = now();
+        if (result.conclusive && !partial) {
+          softMemory.delete(key);
+          cache[key] = { info, updatedAt: timestamp2 };
+          persistCache();
+        } else {
+          softMemory.set(key, { info, partial, updatedAt: timestamp2 });
+        }
+        return {
+          info,
+          partial,
+          fromCache: false,
+          failed: !info && !result.conclusive
+        };
+      }).catch(() => {
+        softMemory.set(key, { info: null, partial: false, updatedAt: now() });
+        return { info: null, partial: false, fromCache: false, failed: true };
+      }).finally(() => {
+        if (pending.get(key) === request) {
+          pending.delete(key);
+        }
+      });
+      pending.set(key, request);
+      return request;
+    }
+    resolve.peek = (item) => {
+      const key = buildReviewLexiconCacheKey(item);
+      if (!key) {
+        return { hit: false, info: null, partial: false, fromCache: false };
+      }
+      return readFreshEntry(key);
+    };
+    return resolve;
+  }
+
+  // src/core/review-ai-cache.js
+  var REVIEW_AI_CACHE_KEY = "bangumi-scout.review-ai-cache.v1";
+  var CACHE_LIMIT5 = 100;
+  var DEFAULT_CACHE_AGE3 = 7 * 24 * 60 * 60 * 1e3;
+  function defaultRawGet4(key, fallback) {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function defaultRawSet4(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function trimCache5(cache, limit) {
+    return Object.fromEntries(
+      Object.entries(cache).sort(
+        (left, right) => Number(right[1]?.updatedAt ?? 0) - Number(left[1]?.updatedAt ?? 0)
+      ).slice(0, limit)
+    );
+  }
+  function hasValidSuggestData(data) {
+    return Boolean(
+      data && typeof data === "object" && Array.isArray(data.suggestions) && data.suggestions.length > 0
+    );
+  }
+  function normalizeContextMeta(meta) {
+    if (!meta || typeof meta !== "object") {
+      return null;
+    }
+    const commentCount = Math.max(0, Math.round(Number(meta.commentCount) || 0));
+    const commentChars = Math.max(0, Math.round(Number(meta.commentChars) || 0));
+    const pageTextChars = Math.max(0, Math.round(Number(meta.pageTextChars) || 0));
+    return {
+      commentCount,
+      commentChars,
+      pageTextChars,
+      totalChars: commentChars + pageTextChars
+    };
+  }
+  function buildReviewAiCacheKey(item, settings, snapshot) {
+    const sites = item?.sites ?? item?.externalIds ?? {};
+    const itemKey = sites.bangumi ? `bgm:${sites.bangumi}` : item?.id ? `id:${item.id}` : null;
+    if (!itemKey) {
+      return null;
+    }
+    const config = normalizeAiReviewConfig(settings?.aiReview);
+    const fingerprint = hashPromptFingerprint(
+      JSON.stringify({
+        baseUrl: String(settings?.ai?.baseUrl ?? "").trim(),
+        model: String(settings?.ai?.model ?? "").trim(),
+        mode: snapshot?.mode ?? "archived",
+        watchedEpisode: snapshot?.watchedEpisode ?? null,
+        rating: snapshot?.rating ?? null,
+        showSummary: config.showSummary,
+        style: config.style,
+        length: config.length,
+        suggestionCount: config.suggestionCount,
+        includeLexicon: config.includeLexicon,
+        includePageComments: config.includePageComments,
+        includePageText: config.includePageText,
+        maxPageContextChars: config.maxPageContextChars,
+        avoidSpoilers: config.avoidSpoilers,
+        extraInstruction: config.extraInstruction,
+        systemPrompt: config.systemPrompt,
+        suggestTemplate: config.suggestTemplate
+      })
+    );
+    return `${itemKey}:${fingerprint}`;
+  }
+  function createReviewAiService(options = {}) {
+    const suggestFetcher = options.suggestFetcher ?? generateReviewSuggestionsWithDeepSeek;
+    const polishFetcher = options.polishFetcher ?? polishReviewWithDeepSeek;
+    const rawGet5 = options.storageGet ?? defaultRawGet4;
+    const rawSet5 = options.storageSet ?? defaultRawSet4;
+    const now = options.now ?? (() => Date.now());
+    const cacheLimit = Number(options.cacheLimit) || CACHE_LIMIT5;
+    const cacheAge = Number(options.cacheAge) || DEFAULT_CACHE_AGE3;
+    function loadCache2() {
+      const stored = rawGet5(REVIEW_AI_CACHE_KEY, "");
+      if (!stored) {
+        return {};
+      }
+      try {
+        const parsed = typeof stored === "string" ? JSON.parse(stored) : stored;
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+    let cache = loadCache2();
+    const pending = /* @__PURE__ */ new Map();
+    function persistCache() {
+      cache = trimCache5(cache, cacheLimit);
+      rawSet5(REVIEW_AI_CACHE_KEY, JSON.stringify(cache));
+    }
+    function readFreshEntry(key) {
+      if (!key) {
+        return { hit: false, data: null, updatedAt: 0, contextMeta: null };
+      }
+      const entry = cache[key];
+      if (!entry || typeof entry !== "object") {
+        return { hit: false, data: null, updatedAt: 0, contextMeta: null };
+      }
+      const updatedAt = Number(entry.updatedAt);
+      if (!Number.isFinite(updatedAt) || now() - updatedAt >= cacheAge || !hasValidSuggestData(entry.data)) {
+        return { hit: false, data: null, updatedAt: 0, contextMeta: null };
+      }
+      return {
+        hit: true,
+        data: entry.data,
+        updatedAt,
+        contextMeta: normalizeContextMeta(entry.contextMeta)
+      };
+    }
+    function peekSuggestions(item, settings, snapshot) {
+      const key = buildReviewAiCacheKey(item, settings, snapshot);
+      const fresh = readFreshEntry(key);
+      return {
+        key,
+        hit: fresh.hit,
+        data: fresh.data,
+        fromCache: fresh.hit,
+        updatedAt: fresh.updatedAt,
+        contextMeta: fresh.contextMeta
+      };
+    }
+    async function resolveSuggestions(item, settings, snapshot, callOptions = {}) {
+      const force = Boolean(callOptions.force);
+      const key = buildReviewAiCacheKey(item, settings, snapshot);
+      if (!force && key) {
+        const fresh = readFreshEntry(key);
+        if (fresh.hit) {
+          return {
+            key,
+            data: fresh.data,
+            fromCache: true,
+            updatedAt: fresh.updatedAt,
+            contextMeta: fresh.contextMeta
+          };
+        }
+        if (pending.has(key)) {
+          return pending.get(key);
+        }
+      }
+      const contextMeta = summarizeReviewAiContext(snapshot);
+      const request = Promise.resolve().then(() => suggestFetcher(settings, snapshot, callOptions)).then((data) => {
+        const updatedAt = now();
+        if (key && hasValidSuggestData(data)) {
+          cache[key] = { data, updatedAt, contextMeta };
+          persistCache();
+        }
+        return {
+          key,
+          data,
+          fromCache: false,
+          updatedAt,
+          contextMeta
+        };
+      }).finally(() => {
+        if (key && pending.get(key) === request) {
+          pending.delete(key);
+        }
+      });
+      if (key) {
+        pending.set(key, request);
+      }
+      return request;
+    }
+    async function polish(settings, snapshot, input = {}, callOptions = {}) {
+      return polishFetcher(settings, snapshot, input, callOptions);
+    }
+    function clear() {
+      cache = {};
+      persistCache();
+    }
+    return {
+      peekSuggestions,
+      resolveSuggestions,
+      polish,
+      clear
+    };
+  }
+
+  // src/core/season.js
+  var CHINESE_DIGITS = {
+    零: 0,
+    "〇": 0,
+    一: 1,
+    二: 2,
+    两: 2,
+    三: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    七: 7,
+    八: 8,
+    九: 9
+  };
+  var ROMAN_NUMERALS = {
+    i: 1,
+    ii: 2,
+    iii: 3,
+    iv: 4,
+    v: 5,
+    vi: 6,
+    vii: 7,
+    viii: 8,
+    ix: 9,
+    x: 10
+  };
+  var SEASON_PATTERNS = [
+    {
+      pattern: /第\s*([0-9一二两三四五六七八九十百零〇]+)\s*[季期部篇]/iu,
+      number: (value) => parsePositiveInteger(value)
+    },
+    {
+      pattern: /\bseason\s*0*([0-9]{1,2})\b/iu,
+      number: (value) => parsePositiveInteger(value)
+    },
+    {
+      pattern: /\b0*([0-9]{1,2})(?:st|nd|rd|th)\s+season\b/iu,
+      number: (value) => parsePositiveInteger(value)
+    },
+    {
+      pattern: /\bpart\s*0*([0-9]{1,2})\b/iu,
+      number: (value) => parsePositiveInteger(value)
+    },
+    {
+      pattern: /\bs0*([1-9][0-9]?)\b/iu,
+      number: (value) => parsePositiveInteger(value)
+    },
+    {
+      pattern: /(?:^|[\s:：·\-])([ivx]{1,8})(?=\s*(?:season|part)\b|$)/iu,
+      number: (value) => ROMAN_NUMERALS[value.toLocaleLowerCase()] ?? null
+    }
+  ];
+  function parsePositiveInteger(value) {
+    const number = Number(value);
+    return Number.isInteger(number) && number >= 1 && number <= 99 ? number : null;
+  }
+  function parseChineseNumber(value) {
+    const text = String(value ?? "").trim();
+    if (!text) {
+      return null;
+    }
+    if (/^\d+$/u.test(text)) {
+      return parsePositiveInteger(text);
+    }
+    let total = 0;
+    let current = 0;
+    for (const character of text) {
+      if (Object.hasOwn(CHINESE_DIGITS, character)) {
+        current = CHINESE_DIGITS[character];
+        continue;
+      }
+      if (character === "十") {
+        total += (current || 1) * 10;
+        current = 0;
+        continue;
+      }
+      if (character === "百") {
+        total += (current || 1) * 100;
+        current = 0;
+        continue;
+      }
+      return null;
+    }
+    const number = total + current;
+    return Number.isInteger(number) && number >= 1 && number <= 99 ? number : null;
+  }
+  function parseSeasonLabel(value) {
+    const text = String(value ?? "").normalize("NFKC").trim();
+    if (!text) {
+      return { number: null, label: null };
+    }
+    for (const candidate of SEASON_PATTERNS) {
+      const match = text.match(candidate.pattern);
+      if (!match) {
+        continue;
+      }
+      const raw = match[1];
+      const number = /^[0-9]+$/u.test(raw) ? parsePositiveInteger(raw) : candidate.number(raw) ?? parseChineseNumber(raw);
+      if (number) {
+        return {
+          number,
+          label: `第${number}季`
+        };
+      }
+    }
+    return { number: null, label: null };
+  }
+  function coerceYear(value) {
+    const match = String(value ?? "").match(/^(\d{4})/u);
+    return match ? Number(match[1]) : null;
+  }
+  function coerceSeasonNumber(value) {
+    const number = Number(value);
+    return Number.isInteger(number) && number >= 1 && number <= 99 ? number : null;
+  }
+  function createSeasonDescriptor({
+    key,
+    title,
+    names = [],
+    begin = null,
+    year = null,
+    season = null
+  } = {}) {
+    const explicitNumber = coerceSeasonNumber(season?.number);
+    const parsed = [title, ...names].map(parseSeasonLabel).find((candidate) => candidate.number);
+    const number = explicitNumber ?? parsed?.number ?? null;
+    const label = String(season?.label ?? "").trim() || parsed?.label || (number ? `第${number}季` : null);
+    const cleanKey = String(key ?? season?.key ?? "").trim() || null;
+    return {
+      key: cleanKey,
+      number,
+      label,
+      year: coerceYear(year) ?? coerceYear(begin)
+    };
+  }
+  function seasonLabelFromItem(item) {
+    if (item?.season?.label) {
+      return String(item.season.label);
+    }
+    if (item?.season?.number) {
+      return `第${item.season.number}季`;
+    }
+    return parseSeasonLabel(
+      [item?.displayTitle, item?.title, ...item?.names ?? []].filter(Boolean).join(" ")
+    ).label;
   }
 
   // src/core/record-jsonl.js
@@ -3936,47 +7393,52 @@ ${prevIndexText}`;
           "正在把当前远端数据加入同一个提交的备份",
           { percent: 24 }
         );
-        const backups = (await this.listDirectoryFiles(config, BACKUP_DIRECTORY, {
+      }
+      reportProgress(
+        { onProgress },
+        includeAnime && includeWatching ? "watching" : includeAnime ? "data" : "watching",
+        includeAnime && includeWatching ? "正在并行上传已看完档案、索引、在追列表与备份" : includeAnime ? "正在并行上传数据文件、索引与备份" : "正在并行上传正在追数据与备份",
+        { percent: 38 }
+      );
+      const [backupsResult, animeBlob, indexBlob, watchingBlob, backupBlob] = await Promise.all([
+        hasPreviousData ? this.listDirectoryFiles(config, BACKUP_DIRECTORY, {
           extension: ".json",
           ref: library.headSha,
           onProgress
-        })).sort(
+        }) : Promise.resolve([]),
+        includeAnime ? this.createGitBlob(config, animeText, {
+          onProgress,
+          phase: "data",
+          progressLabel: "上传 anime.jsonl"
+        }) : Promise.resolve(null),
+        includeAnime ? this.createGitBlob(config, indexText, {
+          onProgress,
+          phase: "index",
+          progressLabel: "上传 anime-index.jsonl"
+        }) : Promise.resolve(null),
+        includeWatching ? this.createGitBlob(config, watchingText, {
+          onProgress,
+          phase: "watching",
+          progressLabel: "上传 watching.jsonl"
+        }) : Promise.resolve(null),
+        backupText ? this.createGitBlob(config, backupText, {
+          onProgress,
+          phase: "backup",
+          progressLabel: "上传备份快照"
+        }) : Promise.resolve(null)
+      ]);
+      if (hasPreviousData && backupPath) {
+        const backups = [...backupsResult].sort(
           (left, right) => right.name.localeCompare(left.name, "en")
         );
         const backupName = backupPath.split("/").at(-1);
         staleBackups = [
           backupName,
           ...backups.map((backup) => backup.name).filter((name) => name !== backupName)
-        ].sort((left, right) => right.localeCompare(left, "en")).slice(MAX_BACKUP_SNAPSHOTS);
-        staleBackups = staleBackups.filter((name) => name !== backupName).map((name) => `${BACKUP_DIRECTORY}/${name}`);
+        ].sort((left, right) => right.localeCompare(left, "en")).slice(MAX_BACKUP_SNAPSHOTS).filter((name) => name !== backupName).map((name) => `${BACKUP_DIRECTORY}/${name}`);
       }
-      let animeBlob = null;
-      let indexBlob = null;
-      let watchingBlob = null;
       const treeEntries = [];
       if (includeAnime) {
-        reportProgress(
-          { onProgress },
-          "data",
-          "正在生成并上传完整数据文件",
-          { percent: 32 }
-        );
-        animeBlob = await this.createGitBlob(config, animeText, {
-          onProgress,
-          phase: "data",
-          progressLabel: "上传 anime.jsonl"
-        });
-        reportProgress(
-          { onProgress },
-          "index",
-          "正在生成并上传轻量索引",
-          { percent: 46 }
-        );
-        indexBlob = await this.createGitBlob(config, indexText, {
-          onProgress,
-          phase: "index",
-          progressLabel: "上传 anime-index.jsonl"
-        });
         treeEntries.push(
           {
             path: ANIME_JSONL_PATH,
@@ -3993,17 +7455,6 @@ ${prevIndexText}`;
         );
       }
       if (includeWatching) {
-        reportProgress(
-          { onProgress },
-          "watching",
-          "正在生成并上传正在追数据文件",
-          { percent: includeAnime ? 54 : 40 }
-        );
-        watchingBlob = await this.createGitBlob(config, watchingText, {
-          onProgress,
-          phase: "watching",
-          progressLabel: "上传 watching.jsonl"
-        });
         treeEntries.push({
           path: WATCHING_JSONL_PATH,
           mode: "100644",
@@ -4011,11 +7462,6 @@ ${prevIndexText}`;
           sha: watchingBlob
         });
       }
-      const backupBlob = backupText ? await this.createGitBlob(config, backupText, {
-        onProgress,
-        phase: "backup",
-        progressLabel: "上传备份快照"
-      }) : null;
       if (backupPath && backupBlob) {
         treeEntries.push({
           path: backupPath,
@@ -4292,11 +7738,12 @@ ${prevIndexText}`;
             allowDuplicates && !replaceExisting && existing
           );
           const replacedExisting = Boolean(replaceExisting && existing);
+          const preferredArchivedId = archiveFromWatching && primaryWatching && cleanString3(primaryWatching.id) && String(ids[0] ?? "").startsWith("manual-") ? cleanString3(primaryWatching.id) : ids[0];
           const id = appendedDuplicate ? createDuplicateRecordId(
-            existingId ?? ids[0],
+            existingId ?? preferredArchivedId,
             library.records,
             requestedAt
-          ) : existingId ?? ids[0];
+          ) : existingId ?? preferredArchivedId;
           const merged = appendedDuplicate ? createAnimeRecord({
             item,
             selectedResult,
@@ -4348,6 +7795,7 @@ Anime: ${commitTitle(merged.title)}
 Record-Id: ${id}
 Rating: ${merged.rating ?? "unrated"}
 ` + (archivedFromWatching ? `Archived-From: ${WATCHING_JSONL_PATH}
+Removed-Watching-Ids: ${removedWatchingIds.join(", ")}
 ` : "") + `Source: Tampermonkey userscript`,
             onProgress
           });
@@ -7098,381 +10546,6 @@ Source: Bilibili follow page in Tampermonkey`,
     }
   };
 
-  // src/recognizers/page-context.js
-  var MAX_TITLE_CANDIDATES = 24;
-  var MENTION_PATTERNS = [
-    /《([^》\n]{2,80})》/gu,
-    /(?:番名|番剧名|作品名|动画名)[：:\s]*(?:是|叫|为)?\s*[「“"]([^」”"\n]{2,80})[」”"]/giu,
-    /(?:番名|番剧名|作品名|动画名)[：:\s]*(?:是|叫|为)?\s*([^\s，。！？,；;]{2,50})/giu,
-    /(?:这部|该部|本)(?:番|番剧|动画|作品)(?:就是|是|叫|名为)\s*[「“"]?([^」”"\n，。！？,；;]{2,50})/giu
-  ];
-  var GENERIC_MENTIONS = /* @__PURE__ */ new Set([
-    "动画",
-    "番剧",
-    "本作",
-    "作品",
-    "这部番",
-    "这个番"
-  ]);
-  function textOf(element2) {
-    return element2?.textContent?.replace(/\s+/g, " ").trim() ?? "";
-  }
-  function metaContent(...selectors) {
-    for (const selector of selectors) {
-      const element2 = document.querySelector(selector);
-      const content = element2?.getAttribute("content")?.trim();
-      if (content) {
-        return content;
-      }
-    }
-    return "";
-  }
-  function collectJsonLdValues() {
-    const titles = [];
-    const names = /* @__PURE__ */ new Set();
-    for (const script of document.querySelectorAll(
-      'script[type="application/ld+json"]'
-    )) {
-      try {
-        const parsed = JSON.parse(script.textContent ?? "");
-        const queue = Array.isArray(parsed) ? [...parsed] : Array.isArray(parsed?.["@graph"]) ? [...parsed["@graph"]] : [parsed];
-        for (const node of queue) {
-          if (!node || typeof node !== "object") {
-            continue;
-          }
-          const types = Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]];
-          if (!types.some(
-            (type) => /^(?:TVSeries|TVSeason|CreativeWork|Movie|VideoObject)$/u.test(
-              String(type ?? "")
-            )
-          )) {
-            continue;
-          }
-          for (const value of [
-            node.name,
-            node.alternateName,
-            ...Array.isArray(node.alternateName) ? node.alternateName : []
-          ]) {
-            if (typeof value === "string") {
-              const cleaned = cleanDisplayTitle(value);
-              if (cleaned && !names.has(cleaned)) {
-                names.add(cleaned);
-                titles.push(cleaned);
-              }
-            }
-          }
-        }
-      } catch {
-      }
-    }
-    return titles.slice(0, 8);
-  }
-  function collectHeadingTitles() {
-    return [...document.querySelectorAll("h1")].map((element2) => cleanDisplayTitle(textOf(element2))).filter(Boolean).slice(0, 4);
-  }
-  function collectSiteTitleSelectors() {
-    const selectors = [
-      ".media-title",
-      ".bangumi-title",
-      "[class*='media-title']",
-      "[class*='bangumi-title']",
-      "[class*='season-title']"
-    ];
-    return [...new Set(selectors)].flatMap((selector) => [...document.querySelectorAll(selector)]).map((element2) => cleanDisplayTitle(textOf(element2))).filter(Boolean).slice(0, 8);
-  }
-  function collectBreadcrumbText() {
-    const element2 = document.querySelector("[class*='breadcrumb']") ?? document.querySelector("nav[aria-label*='breadcrumb' i]");
-    return textOf(element2).slice(0, 300);
-  }
-  function collectPageExcerpt(maxChars) {
-    const main = document.querySelector("main") ?? document.querySelector("article") ?? document.body;
-    return textOf(main).slice(0, maxChars);
-  }
-  function collectTextBlocks(selectors, options = {}) {
-    const minLength = options.minLength ?? 4;
-    const maxLength = options.maxLength ?? 800;
-    const limit = options.limit ?? 20;
-    const seen = /* @__PURE__ */ new Set();
-    const blocks = [];
-    for (const element2 of document.querySelectorAll(selectors.join(","))) {
-      const text = textOf(element2).slice(0, maxLength);
-      const key = normalizeTitle(text);
-      if (text.length < minLength || seen.has(key)) {
-        continue;
-      }
-      seen.add(key);
-      blocks.push(text);
-      if (blocks.length >= limit) {
-        break;
-      }
-    }
-    return blocks;
-  }
-  function collectDocumentDescription() {
-    return metaContent(
-      'meta[name="description"]',
-      'meta[property="og:description"]',
-      'meta[name="twitter:description"]',
-      '[itemprop="description"]'
-    );
-  }
-  function collectSummary() {
-    const siteSummary = collectTextBlocks(
-      [
-        "#v_desc",
-        ".desc-info-text",
-        ".basic-desc-info",
-        ".video-desc",
-        ".media-summary",
-        ".bangumi-summary",
-        ".summary-content",
-        "[class*='media-intro']",
-        "[class*='bangumi-intro']"
-      ],
-      { minLength: 8, maxLength: 1600, limit: 4 }
-    );
-    const description = collectDocumentDescription();
-    return [...new Set([...siteSummary, description].filter(Boolean))].join("\n").slice(0, 2400);
-  }
-  function collectComments() {
-    return collectTextBlocks(
-      [
-        ".reply-item .reply-content",
-        ".comment-item .comment-content",
-        ".bb-comment .con",
-        "#comment .reply-content",
-        "[class*='short-review'] [class*='content']"
-      ],
-      { minLength: 2, maxLength: 500, limit: 24 }
-    );
-  }
-  function extractTitleMentions(texts) {
-    const seen = /* @__PURE__ */ new Set();
-    const mentions = [];
-    for (const text of texts ?? []) {
-      const value = String(text ?? "");
-      for (const pattern of MENTION_PATTERNS) {
-        pattern.lastIndex = 0;
-        for (const match of value.matchAll(pattern)) {
-          const title = cleanDisplayTitle(match[1]).replace(
-            /^[《「“"']+|[》」”"']+$/gu,
-            ""
-          );
-          const key = normalizeTitle(title);
-          if (title.length < 2 || title.length > 80 || key.length < 2 || GENERIC_MENTIONS.has(title) || seen.has(key)) {
-            continue;
-          }
-          seen.add(key);
-          mentions.push(title);
-        }
-      }
-    }
-    return mentions.slice(0, 16);
-  }
-  function isBilibiliHost(hostname) {
-    const host = String(hostname ?? "").toLocaleLowerCase();
-    return host === "bilibili.com" || host.endsWith(".bilibili.com");
-  }
-  function numericId(value) {
-    const id = String(value ?? "").trim();
-    return /^\d+$/u.test(id) ? id : null;
-  }
-  function cookieUserId(cookie) {
-    return String(cookie ?? "").match(/(?:^|;\s*)DedeUserID=(\d+)(?:;|$)/u)?.[1] ?? null;
-  }
-  function stateUserId(state) {
-    return [
-      state?.mid,
-      state?.user?.mid,
-      state?.userInfo?.mid,
-      state?.profile?.mid,
-      state?.space?.mid
-    ].map(numericId).find(Boolean) ?? null;
-  }
-  function extractBilibiliFollowUid(input, options = {}) {
-    let url;
-    try {
-      url = new URL(
-        typeof input === "string" ? input : String(input?.url ?? globalThis.location?.href ?? ""),
-        "https://www.bilibili.com"
-      );
-    } catch {
-      return null;
-    }
-    if (!isBilibiliHost(url.hostname)) {
-      return null;
-    }
-    const pathUid = url.pathname.match(/^\/(\d+)\/bangumi(?:\/|$)/u)?.[1];
-    if (pathUid) {
-      return pathUid;
-    }
-    if (!/^\/bangumi\/mine\/(?:follow|bangumi)(?:\/|$)/u.test(url.pathname)) {
-      return null;
-    }
-    return cookieUserId(
-      options.cookie ?? (typeof document === "undefined" ? "" : document.cookie)
-    ) ?? stateUserId(
-      options.initialState ?? (typeof globalThis === "undefined" ? null : globalThis.__INITIAL_STATE__)
-    );
-  }
-  function detectPageKind(url) {
-    if (isBilibiliHost(url.hostname)) {
-      if (/^\/(?:\d+\/bangumi|bangumi\/mine\/(?:follow|bangumi))(?:\/|$)/iu.test(
-        url.pathname
-      )) {
-        return "bilibili-follow";
-      }
-      if (/\/bangumi\/media\/md\d+/iu.test(url.pathname)) {
-        return "bilibili-media";
-      }
-      if (/\/bangumi\/play\/(?:ep|ss)\d+/iu.test(url.pathname)) {
-        return "bilibili-play";
-      }
-    }
-    return "generic";
-  }
-  function createPageContext(options = {}) {
-    const url = new URL(location.href);
-    const maxExcerptChars = options.maxExcerptChars ?? 6e3;
-    const summary = collectSummary();
-    const comments = collectComments();
-    const summaryMentions = extractTitleMentions([summary]);
-    const commentMentions = extractTitleMentions(comments);
-    return {
-      url: location.href,
-      host: url.hostname,
-      path: url.pathname,
-      pageKind: detectPageKind(url),
-      documentTitle: cleanDisplayTitle(document.title),
-      openGraphTitle: cleanDisplayTitle(
-        metaContent(
-          'meta[property="og:title"]',
-          'meta[name="twitter:title"]',
-          "title"
-        )
-      ),
-      headings: collectHeadingTitles(),
-      siteTitles: collectSiteTitleSelectors(),
-      jsonLdTitles: collectJsonLdValues(),
-      breadcrumb: collectBreadcrumbText(),
-      excerpt: collectPageExcerpt(maxExcerptChars),
-      summary,
-      comments,
-      summaryMentions,
-      commentMentions,
-      titleMentions: [.../* @__PURE__ */ new Set([...summaryMentions, ...commentMentions])],
-      bilibiliIds: extractBilibiliIds(location.href),
-      bilibiliFollowUid: extractBilibiliFollowUid(location.href)
-    };
-  }
-  function extractTitleCandidates(context) {
-    const sources = [
-      {
-        titles: context.jsonLdTitles,
-        source: "regex:json-ld",
-        confidence: 0.97
-      },
-      {
-        titles: context.siteTitles,
-        source: "regex:site-title",
-        confidence: 0.93
-      },
-      {
-        titles: [context.openGraphTitle],
-        source: "regex:open-graph",
-        confidence: 0.86
-      },
-      {
-        titles: context.headings,
-        source: "regex:heading",
-        confidence: 0.82
-      },
-      {
-        titles: [context.documentTitle],
-        source: "regex:document-title",
-        confidence: 0.74
-      },
-      {
-        titles: context.summaryMentions,
-        source: "regex:summary-mention",
-        confidence: 0.7
-      },
-      {
-        titles: context.commentMentions,
-        source: "regex:comment-mention",
-        confidence: 0.6
-      },
-      {
-        titles: [...new Set(context.titleMentions)].filter(
-          (title) => !context.summaryMentions.includes(title) && !context.commentMentions.includes(title)
-        ),
-        source: "regex:page-mention",
-        confidence: 0.64
-      },
-      {
-        titles: [context.breadcrumb],
-        source: "regex:breadcrumb",
-        confidence: 0.58
-      },
-      {
-        titles: context.siteTitles.length ? [] : context.headings.length ? [] : [context.documentTitle],
-        source: "regex:fallback",
-        confidence: 0.5
-      }
-    ];
-    const candidates = [];
-    for (const source of sources) {
-      for (const rawTitle of source.titles) {
-        extractTitleVariants(rawTitle).forEach((title, variantIndex) => {
-          candidates.push({
-            title,
-            source: source.source,
-            rawTitle,
-            confidence: Math.max(0.35, source.confidence - variantIndex * 0.07)
-          });
-        });
-      }
-    }
-    return uniqueByTitle(candidates).sort((left, right) => right.confidence - left.confidence).slice(0, MAX_TITLE_CANDIDATES);
-  }
-  function collectBilibiliCards(limit = 100) {
-    const cards = /* @__PURE__ */ new Map();
-    const links = document.querySelectorAll(
-      'a[href*="/bangumi/media/md"], a[href*="bangumi/media/md"]'
-    );
-    for (const link of links) {
-      const match = link.getAttribute("href")?.match(/\/bangumi\/media\/md(\d+)/iu);
-      const mediaId = match?.[1];
-      if (!mediaId) {
-        continue;
-      }
-      const container = link.closest(
-        "li, article, [class*='card'], [class*='item'], [class*='cover']"
-      );
-      const titleNode = container?.querySelector(
-        "h1, h2, h3, h4, [class*='title'], [title]"
-      );
-      const imageAlt = container?.querySelector("img[alt]")?.getAttribute("alt");
-      const image = container?.querySelector("img");
-      const title = cleanDisplayTitle(
-        textOf(titleNode) || link.getAttribute("title") || imageAlt || textOf(link)
-      ) || `Bilibili media ${mediaId}`;
-      const existing = cards.get(mediaId);
-      if (!existing || existing.title.startsWith("Bilibili media")) {
-        cards.set(mediaId, {
-          mediaId,
-          title,
-          coverUrl: image?.currentSrc || image?.getAttribute("src") || image?.getAttribute("data-src") || null,
-          source: "bilibili-dom"
-        });
-      }
-      if (cards.size >= limit) {
-        break;
-      }
-    }
-    return [...cards.values()];
-  }
-
   // src/recognizers/bilibili.js
   var FOLLOW_PAGE_SIZE = 30;
   var MAX_FOLLOW_ITEMS = 2e3;
@@ -7511,6 +10584,8 @@ Source: Bilibili follow page in Tampermonkey`,
       names: [...new Set(names)],
       titleVariants: names.flatMap((title) => extractTitleVariants(title)),
       summary: String(result.evaluate ?? ""),
+      actors: String(result.actors ?? ""),
+      staff: String(result.staff ?? ""),
       coverUrl: normalizeCoverUrl(result.cover),
       rating: Number.isFinite(Number(result.rating?.score)) ? Number(result.rating.score) : null,
       ratingCount: Number(result.rating?.count ?? 0) || null,
@@ -7685,96 +10760,6 @@ Source: Bilibili follow page in Tampermonkey`,
       total,
       truncated,
       fetchedPages
-    };
-  }
-
-  // src/recognizers/deepseek.js
-  function completionEndpoint(baseUrl) {
-    const trimmed = String(baseUrl ?? "").trim().replace(/\/+$/u, "");
-    if (/\/chat\/completions$/u.test(trimmed)) {
-      return trimmed;
-    }
-    return `${trimmed}/chat/completions`;
-  }
-  function stripCodeFence(value) {
-    return String(value ?? "").trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "").trim();
-  }
-  function parseModelJson(content) {
-    const text = stripCodeFence(content);
-    try {
-      return JSON.parse(text);
-    } catch {
-      const start = text.indexOf("{");
-      const end = text.lastIndexOf("}");
-      if (start >= 0 && end > start) {
-        return JSON.parse(text.slice(start, end + 1));
-      }
-      throw new Error("DeepSeek 未返回可解析的 JSON");
-    }
-  }
-  async function inferAnimeWithDeepSeek(settings, pageContext) {
-    if (!settings.ai?.enabled) {
-      throw new Error("AI 识别尚未启用");
-    }
-    if (!settings.ai.apiKey) {
-      throw new Error("请先在设置中填写 DeepSeek API Key");
-    }
-    const maxChars = settings.ai.maxContextChars;
-    const promptPayload = {
-      url: pageContext.url,
-      pageTitle: pageContext.documentTitle,
-      openGraphTitle: pageContext.openGraphTitle,
-      headings: pageContext.headings.slice(0, 4),
-      structuredDataTitles: pageContext.jsonLdTitles.slice(0, 6),
-      breadcrumb: pageContext.breadcrumb,
-      synopsis: pageContext.summary,
-      comments: pageContext.comments.slice(0, 24),
-      regexMentions: pageContext.titleMentions.slice(0, 12),
-      bilibiliMetadata: pageContext.bilibiliMetadata ? {
-        title: pageContext.bilibiliMetadata.title,
-        names: pageContext.bilibiliMetadata.names,
-        synopsis: pageContext.bilibiliMetadata.summary,
-        rating: pageContext.bilibiliMetadata.rating
-      } : null,
-      pageExcerpt: pageContext.excerpt.slice(0, maxChars)
-    };
-    const response = await requestJson(completionEndpoint(settings.ai.baseUrl), {
-      method: "POST",
-      timeout: 3e4,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${settings.ai.apiKey}`
-      },
-      body: JSON.stringify({
-        model: settings.ai.model,
-        temperature: 0,
-        max_tokens: 400,
-        messages: [
-          {
-            role: "system",
-            content: "你是番剧识别器。根据网页上下文判断页面正在介绍、播放或讨论的具体动画系列。页面标题、结构化数据、作品简介比评论更可靠；评论可用于补充别名和线索，但评论里也可能提到其他作品。不要把集数、播放平台、清晰度、文章标题或评论者的泛称误认为作品名。只输出 JSON。"
-          },
-          {
-            role: "user",
-            content: `${JSON.stringify(promptPayload)}
-
-输出格式：{"title":"作品主标题或null","alternateTitles":["别名"],"confidence":0到1,"reason":"简短依据"}。无法确定时 title 为 null。`
-          }
-        ]
-      })
-    });
-    const content = response?.choices?.[0]?.message?.content;
-    if (!content) {
-      throw new Error("DeepSeek 返回内容为空");
-    }
-    const parsed = parseModelJson(content);
-    const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
-    const alternateTitles = Array.isArray(parsed.alternateTitles) ? parsed.alternateTitles.filter((item) => typeof item === "string") : [];
-    return {
-      title: title || null,
-      alternateTitles,
-      confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0)),
-      reason: String(parsed.reason ?? "")
     };
   }
 
@@ -8185,17 +11170,6 @@ Source: Bilibili follow page in Tampermonkey`,
     "stroke-linejoin": "round"
   };
 
-  // node_modules/lucide/dist/esm/icons/archive.js
-  var Archive = [
-    "svg",
-    defaultAttributes,
-    [
-      ["rect", { width: "20", height: "5", x: "2", y: "3", rx: "1" }],
-      ["path", { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" }],
-      ["path", { d: "M10 12h4" }]
-    ]
-  ];
-
   // node_modules/lucide/dist/esm/icons/book-open.js
   var BookOpen = [
     "svg",
@@ -8309,6 +11283,16 @@ Source: Bilibili follow page in Tampermonkey`,
       ["path", { d: "M15 3h6v6" }],
       ["path", { d: "M10 14 21 3" }],
       ["path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" }]
+    ]
+  ];
+
+  // node_modules/lucide/dist/esm/icons/fast-forward.js
+  var FastForward = [
+    "svg",
+    defaultAttributes,
+    [
+      ["polygon", { points: "13 19 22 12 13 5 13 19" }],
+      ["polygon", { points: "2 19 11 12 2 5 2 19" }]
     ]
   ];
 
@@ -8435,16 +11419,6 @@ Source: Bilibili follow page in Tampermonkey`,
       ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
       ["path", { d: "M15 3v18" }],
       ["path", { d: "m8 9 3 3-3 3" }]
-    ]
-  ];
-
-  // node_modules/lucide/dist/esm/icons/plus.js
-  var Plus = [
-    "svg",
-    defaultAttributes,
-    [
-      ["path", { d: "M5 12h14" }],
-      ["path", { d: "M12 5v14" }]
     ]
   ];
 
@@ -8620,9 +11594,87 @@ Source: Bilibili follow page in Tampermonkey`,
   ];
 
   // src/ui/panel.css
-  var panel_default = ':host {\n  all: initial;\n  --scout-bg: #f7f7f4;\n  --scout-panel: #ffffff;\n  --scout-ink: #161917;\n  --scout-muted: #66706a;\n  --scout-line: #dfe3df;\n  --scout-accent: #2563eb;\n  --scout-accent-soft: #e8efff;\n  --scout-good: #16845b;\n  --scout-warn: #b66a16;\n  --scout-bad: #c13c3c;\n  --scout-shadow: 0 18px 48px rgb(18 25 21 / 18%);\n  color: var(--scout-ink);\n  font-family:\n    Inter, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui,\n    sans-serif;\n  font-size: 14px;\n  line-height: 1.5;\n}\n\n.scout-launcher[data-page-kind="bilibili-follow"],\n.scout-panel[data-page-kind="bilibili-follow"] {\n  --scout-accent: #e45886;\n  --scout-accent-soft: #fff0f5;\n  --scout-good: #be3e6a;\n}\n\n* {\n  box-sizing: border-box;\n}\n\nbutton,\ninput,\nselect,\ntextarea {\n  font: inherit;\n}\n\nbutton {\n  color: inherit;\n  -webkit-tap-highlight-color: transparent;\n}\n\n.scout-root {\n  position: fixed;\n  right: 20px;\n  bottom: 20px;\n  z-index: 2147483646;\n}\n\n.scout-launcher {\n  position: fixed;\n  right: 20px;\n  bottom: 20px;\n  display: grid;\n  width: 44px;\n  height: 44px;\n  padding: 0;\n  border: 1px solid rgb(255 255 255 / 22%);\n  border-radius: 9px;\n  background: #17201b;\n  color: #fff;\n  box-shadow: 0 8px 26px rgb(10 15 12 / 28%);\n  cursor: grab;\n  place-items: center;\n  touch-action: none;\n  user-select: none;\n  transition:\n    transform 140ms ease,\n    background 140ms ease,\n    width 140ms ease,\n    height 140ms ease,\n    border-radius 140ms ease;\n}\n\n.scout-launcher:hover {\n  background: #25312a;\n  transform: translateY(-1px);\n}\n\n.scout-launcher[data-page-kind="bilibili-follow"] {\n  border-color: rgb(255 255 255 / 42%);\n  background: #9f2f58;\n  box-shadow: 0 9px 28px rgb(133 31 70 / 34%);\n}\n\n.scout-launcher[data-page-kind="bilibili-follow"]:hover {\n  background: #b43a67;\n}\n\n.scout-launcher:active {\n  transform: translateY(1px) scale(0.98);\n}\n\n.scout-launcher.is-dragging {\n  cursor: grabbing;\n  transform: none;\n  transition: none;\n}\n\n.scout-launcher-label {\n  display: none;\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0;\n  line-height: 1;\n  writing-mode: vertical-rl;\n}\n\n.scout-launcher.is-side-docked {\n  display: flex;\n  width: 24px;\n  height: 64px;\n  flex-direction: column;\n  gap: 4px;\n  padding: 5px 2px;\n}\n\n.scout-launcher[data-site-mode="passive"] {\n  width: 21px;\n  height: 56px;\n  border-color: rgb(255 255 255 / 16%);\n  border-radius: 7px 0 0 7px;\n  opacity: 0.62;\n  transform: translateX(3px);\n}\n\n.scout-launcher[data-site-mode="passive"]:hover,\n.scout-launcher[data-site-mode="passive"]:focus-visible {\n  opacity: 1;\n  transform: translateX(0);\n}\n\n.scout-launcher.is-side-docked .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n}\n\n.scout-launcher.is-side-docked .scout-launcher-label {\n  display: block;\n  font-size: 9px;\n}\n\n.scout-launcher.is-docked-left {\n  border-radius: 0 8px 8px 0;\n}\n\n.scout-launcher.is-docked-right {\n  border-radius: 8px 0 0 8px;\n}\n\n.scout-launcher.is-side-docked .scout-launcher-dot {\n  top: 3px;\n  right: 2px;\n  width: 8px;\n  height: 8px;\n}\n\n.scout-root button:focus-visible,\n.scout-root input:focus-visible,\n.scout-root select:focus-visible,\n.scout-root textarea:focus-visible {\n  outline: 2px solid var(--scout-accent);\n  outline-offset: 2px;\n}\n\n.scout-launcher .lucide {\n  width: 21px;\n  height: 21px;\n}\n\n.scout-launcher-dot {\n  position: absolute;\n  top: -3px;\n  right: -3px;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 999px;\n  background: var(--scout-muted);\n}\n\n.scout-launcher-dot[data-tone="good"] {\n  background: var(--scout-good);\n}\n\n.scout-launcher-dot[data-tone="warn"] {\n  background: var(--scout-warn);\n}\n\n.scout-launcher-dot[data-tone="bad"] {\n  background: var(--scout-bad);\n}\n\n.scout-panel {\n  position: fixed;\n  right: 20px;\n  bottom: 64px;\n  display: flex;\n  overflow: hidden;\n  width: min(420px, calc(100vw - 24px));\n  height: min(680px, calc(100vh - 96px));\n  min-width: 340px;\n  min-height: 420px;\n  max-width: calc(100vw - 24px);\n  max-height: calc(100vh - 24px);\n  flex-direction: column;\n  border: 1px solid var(--scout-line);\n  border-radius: 12px;\n  background: var(--scout-panel);\n  box-shadow: var(--scout-shadow);\n  container-name: scout-panel;\n  container-type: inline-size;\n}\n\n.scout-panel-header {\n  cursor: grab;\n  touch-action: none;\n}\n\n.scout-panel.is-dragging,\n.scout-panel.is-dragging .scout-panel-header {\n  cursor: grabbing;\n  user-select: none;\n}\n\n.scout-panel.is-dragging .scout-panel-header {\n  background: var(--scout-bg);\n}\n\n.scout-panel.is-resizing,\n.scout-panel.is-resizing * {\n  cursor: nwse-resize !important;\n  user-select: none;\n}\n\n.scout-resize-handle {\n  position: absolute;\n  right: 2px;\n  bottom: 2px;\n  z-index: 5;\n  width: 25px;\n  height: 25px;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  cursor: nwse-resize;\n  touch-action: none;\n}\n\n.scout-resize-handle::before,\n.scout-resize-handle::after {\n  position: absolute;\n  right: 5px;\n  bottom: 5px;\n  width: 10px;\n  height: 10px;\n  border-right: 2px solid #9aa39d;\n  border-bottom: 2px solid #9aa39d;\n  content: "";\n}\n\n.scout-resize-handle::after {\n  right: 9px;\n  bottom: 9px;\n  width: 5px;\n  height: 5px;\n  opacity: 0.55;\n}\n\n.scout-drag-indicator {\n  display: inline-grid;\n  width: 24px;\n  height: 30px;\n  flex: 0 0 auto;\n  color: #98a09b;\n  place-items: center;\n}\n\n.scout-drag-indicator .lucide {\n  width: 16px;\n  height: 16px;\n}\n\n.scout-dock-button:hover {\n  color: var(--scout-accent);\n}\n\n.scout-settings-backdrop {\n  position: fixed;\n  z-index: 2147483645;\n  inset: 0;\n  background: rgb(12 18 14 / 24%);\n}\n\n.scout-cover-viewer {\n  position: fixed;\n  z-index: 2147483647;\n  display: grid;\n  padding: 28px;\n  background: rgb(7 11 9 / 88%);\n  cursor: zoom-out;\n  inset: 0;\n  place-items: center;\n}\n\n.scout-cover-viewer-image {\n  display: block;\n  width: auto;\n  max-width: min(92vw, 900px);\n  height: auto;\n  max-height: min(84vh, 1100px);\n  border: 1px solid rgb(255 255 255 / 24%);\n  border-radius: 10px;\n  object-fit: contain;\n  box-shadow: 0 30px 90px rgb(0 0 0 / 50%);\n  cursor: default;\n}\n\n.scout-cover-viewer-title {\n  position: absolute;\n  right: 28px;\n  bottom: 18px;\n  left: 28px;\n  margin: 0;\n  color: rgb(255 255 255 / 72%);\n  font-size: 12px;\n  text-align: center;\n}\n\n.scout-cover-viewer-close {\n  position: absolute;\n  top: 18px;\n  right: 18px;\n  border-color: rgb(255 255 255 / 28%);\n  background: rgb(15 22 18 / 76%);\n  color: #fff;\n  cursor: pointer;\n}\n\n.scout-settings-window {\n  position: fixed;\n  top: 50%;\n  left: 50%;\n  z-index: 2147483647;\n  display: flex;\n  overflow: hidden;\n  width: min(430px, calc(100vw - 24px));\n  max-height: min(780px, calc(100vh - 48px));\n  flex-direction: column;\n  border: 1px solid var(--scout-line);\n  border-radius: 12px;\n  background: var(--scout-panel);\n  box-shadow: var(--scout-shadow);\n  transform: translate(-50%, -50%);\n}\n\n.scout-panel[hidden],\n.scout-settings-window[hidden],\n.scout-settings-backdrop[hidden],\n.scout-view[hidden],\n[hidden] {\n  display: none !important;\n}\n\n.scout-header {\n  display: flex;\n  min-height: 54px;\n  align-items: center;\n  gap: 10px;\n  padding: 10px 12px;\n  border-bottom: 1px solid var(--scout-line);\n}\n\n.scout-brand-mark {\n  display: grid;\n  width: 30px;\n  height: 30px;\n  flex: 0 0 auto;\n  border-radius: 7px;\n  background: #17201b;\n  color: #fff;\n  place-items: center;\n}\n\n.scout-panel[data-page-kind="bilibili-follow"] .scout-brand-mark {\n  background: #9f2f58;\n}\n\n.scout-panel[data-page-kind="bilibili-follow"] .scout-section-title .lucide {\n  color: #c74574;\n}\n\n.scout-brand-mark .lucide {\n  width: 17px;\n  height: 17px;\n}\n\n.scout-brand {\n  min-width: 0;\n  flex: 1;\n}\n\n.scout-brand-title {\n  overflow: hidden;\n  margin: 0;\n  font-size: 14px;\n  font-weight: 700;\n  letter-spacing: 0;\n  line-height: 1.25;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-brand-state {\n  overflow: hidden;\n  margin: 2px 0 0;\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.3;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-icon-button {\n  display: inline-grid;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  flex: 0 0 auto;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  cursor: pointer;\n  place-items: center;\n}\n\n.scout-icon-button:hover {\n  border-color: var(--scout-line);\n  background: var(--scout-bg);\n}\n\n.scout-icon-button .lucide {\n  width: 16px;\n  height: 16px;\n}\n\n.scout-body {\n  overflow: auto;\n  min-height: 0;\n  flex: 1;\n  overscroll-behavior: contain;\n}\n\n.scout-view {\n  padding: 14px;\n}\n\n.scout-result-head {\n  padding: 4px 2px 13px;\n  border-bottom: 1px solid var(--scout-line);\n}\n\n.scout-result-head.has-cover {\n  display: grid;\n  grid-template-columns: clamp(96px, 29%, 148px) minmax(0, 1fr);\n  gap: 14px;\n  align-items: start;\n}\n\n.scout-result-copy {\n  min-width: 0;\n}\n\n.scout-cover {\n  display: block;\n  overflow: hidden;\n  width: 100%;\n  padding: 0;\n  aspect-ratio: 3 / 4;\n  border: 1px solid var(--scout-line);\n  border-radius: 8px;\n  background: var(--scout-bg);\n  cursor: zoom-in;\n  box-shadow: 0 8px 20px rgb(19 28 23 / 12%);\n  transition:\n    transform 140ms ease,\n    box-shadow 140ms ease;\n}\n\n.scout-cover:hover:not(:disabled) {\n  transform: translateY(-1px);\n  box-shadow: 0 12px 26px rgb(19 28 23 / 18%);\n}\n\n.scout-cover-image {\n  display: block;\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n}\n\n.scout-eyebrow {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 7px;\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-weight: 700;\n  letter-spacing: 0.02em;\n}\n\n.scout-confidence {\n  display: inline-flex;\n  align-items: center;\n  min-height: 19px;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0;\n}\n\n.scout-confidence[data-tone="good"] {\n  background: #e5f5ed;\n  color: #116b49;\n}\n\n.scout-confidence[data-tone="warn"] {\n  background: #fff1df;\n  color: #8a4c0a;\n}\n\n.scout-title {\n  margin: 0;\n  font-size: 23px;\n  font-weight: 760;\n  letter-spacing: 0;\n  line-height: 1.2;\n  overflow-wrap: anywhere;\n}\n\n.scout-subtitle {\n  margin: 7px 0 0;\n  color: var(--scout-muted);\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n\n.scout-actions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 7px;\n  margin-top: 12px;\n}\n\n.scout-button {\n  display: inline-flex;\n  min-height: 32px;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  padding: 5px 10px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-weight: 650;\n  text-decoration: none;\n  cursor: pointer;\n  transition:\n    transform 110ms ease,\n    border-color 110ms ease,\n    background 110ms ease,\n    box-shadow 110ms ease;\n}\n\n.scout-button:hover {\n  background: var(--scout-bg);\n}\n\n.scout-button:active:not(:disabled) {\n  transform: translateY(1px) scale(0.98);\n}\n\n.scout-button.is-confirmed {\n  animation: scout-confirm 420ms ease;\n}\n\n.scout-button[data-variant="primary"] {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n  color: #fff;\n}\n\n.scout-button[data-variant="primary"]:hover {\n  background: #1d4fd0;\n}\n\n.scout-button[data-variant="danger"] {\n  border-color: var(--scout-bad);\n  background: var(--scout-bad);\n  color: #fff;\n}\n\n.scout-button[data-variant="danger"]:hover:not(:disabled) {\n  border-color: #a62f2f;\n  background: #a62f2f;\n}\n\n.scout-button:disabled {\n  cursor: not-allowed;\n  opacity: 0.48;\n}\n\n.scout-button .lucide {\n  width: 14px;\n  height: 14px;\n}\n\n.scout-spin {\n  animation: scout-spin 900ms linear infinite;\n}\n\n.scout-button.is-loading .lucide {\n  animation: scout-spin 900ms linear infinite;\n}\n\n@keyframes scout-confirm {\n  0% {\n    box-shadow: 0 0 0 0 rgb(37 99 235 / 32%);\n  }\n\n  100% {\n    box-shadow: 0 0 0 8px rgb(37 99 235 / 0%);\n  }\n}\n\n@keyframes scout-spin {\n  to {\n    transform: rotate(360deg);\n  }\n}\n\n.scout-search {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-top: 12px;\n}\n\n.scout-search-field {\n  position: relative;\n  flex: 1;\n  min-width: 0;\n}\n\n.scout-search-field > .lucide {\n  position: absolute;\n  top: 50%;\n  left: 10px;\n  width: 15px;\n  height: 15px;\n  color: var(--scout-muted);\n  pointer-events: none;\n  transform: translateY(-50%);\n}\n\n.scout-search .scout-button {\n  flex-shrink: 0;\n  min-height: 34px;\n}\n\n.scout-search input,\n.scout-field input,\n.scout-field select,\n.scout-review {\n  width: 100%;\n  min-height: 34px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #fff;\n  color: var(--scout-ink);\n}\n\n.scout-search input {\n  padding: 6px 9px 6px 32px;\n}\n\n.scout-field input,\n.scout-field select {\n  padding: 6px 9px;\n}\n\n.scout-field input::placeholder {\n  color: #929a95;\n}\n\n.scout-review {\n  min-height: 82px;\n  margin-top: 10px;\n  padding: 8px 9px;\n  line-height: 1.5;\n  resize: vertical;\n}\n\n.scout-review:disabled {\n  cursor: not-allowed;\n  opacity: 0.6;\n}\n\n.scout-evidence {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  margin-top: 9px;\n}\n\n.scout-evidence-item {\n  display: inline-flex;\n  min-height: 22px;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: var(--scout-bg);\n  color: #4e5752;\n  font-size: 10px;\n  font-weight: 650;\n}\n\n.scout-evidence-item .lucide {\n  width: 12px;\n  height: 12px;\n  color: var(--scout-muted);\n}\n\n.scout-section {\n  padding: 14px 0;\n  border-top: 1px solid var(--scout-line);\n}\n\n.scout-section:first-child {\n  padding-top: 0;\n  border-top: 0;\n}\n\n.scout-section-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin: 0 0 10px;\n  font-size: 12px;\n  font-weight: 750;\n  letter-spacing: 0;\n}\n\n.scout-section-title .lucide {\n  width: 15px;\n  height: 15px;\n  color: var(--scout-muted);\n}\n\n.scout-list {\n  display: grid;\n  gap: 0;\n  margin: 7px 0 0;\n}\n\n.scout-list-row {\n  display: grid;\n  width: 100%;\n  min-height: 48px;\n  grid-template-columns: minmax(0, 1fr) auto;\n  gap: 10px;\n  align-items: center;\n  padding: 8px 7px;\n  border: 0;\n  border-top: 1px solid var(--scout-line);\n  border-radius: 0;\n  background: transparent;\n  color: var(--scout-ink);\n  font: inherit;\n  text-align: left;\n  transition:\n    transform 100ms ease,\n    background 120ms ease,\n    box-shadow 120ms ease;\n}\n\n.scout-list-row:first-child {\n  border-top: 0;\n}\n\nbutton.scout-list-row {\n  cursor: pointer;\n}\n\nbutton.scout-list-row:hover {\n  border-radius: 6px;\n  background: #f3f6f4;\n  box-shadow: inset 0 0 0 1px var(--scout-line);\n}\n\nbutton.scout-list-row:active {\n  transform: scale(0.988);\n  background: var(--scout-accent-soft);\n}\n\n.scout-list-row.is-selected {\n  border-radius: 6px;\n  background: var(--scout-accent-soft);\n  box-shadow: inset 0 0 0 1px #b9caf6;\n}\n\n.scout-list-copy {\n  min-width: 0;\n}\n\n.scout-list-title {\n  overflow: hidden;\n  font-size: 12px;\n  font-weight: 650;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-list-meta {\n  overflow: hidden;\n  margin-top: 2px;\n  color: var(--scout-muted);\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-score {\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-row-tail {\n  display: inline-flex;\n  min-width: 48px;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 4px;\n}\n\n.scout-row-check {\n  display: inline-grid;\n  width: 17px;\n  height: 17px;\n  border-radius: 999px;\n  background: var(--scout-accent);\n  color: #fff;\n  opacity: 0;\n  place-items: center;\n  transform: scale(0.7);\n  transition:\n    opacity 120ms ease,\n    transform 120ms ease;\n}\n\n.scout-row-check .lucide {\n  width: 11px;\n  height: 11px;\n  stroke-width: 3;\n}\n\n.scout-list-row.is-selected .scout-row-check {\n  opacity: 1;\n  transform: scale(1);\n}\n\n.scout-batch-heading {\n  display: flex;\n  min-width: 0;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n\n.scout-batch-heading .scout-section-title {\n  min-width: 0;\n  margin-bottom: 0;\n}\n\n.scout-batch-heading .scout-section-title span {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-batch-summary {\n  flex: 0 0 auto;\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-batch-progress {\n  margin-top: 9px;\n  padding: 8px 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #fafbfa;\n}\n\n.scout-batch-progress-copy {\n  display: flex;\n  min-width: 0;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  color: var(--scout-muted);\n  font-size: 10px;\n}\n\n.scout-batch-progress-label {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-batch-progress-value {\n  flex: 0 0 auto;\n  color: var(--scout-ink);\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-batch-progress-bar {\n  position: relative;\n  overflow: hidden;\n  height: 4px;\n  margin-top: 7px;\n  border-radius: 999px;\n  background: #e7ebe8;\n}\n\n.scout-batch-progress-fill {\n  display: block;\n  height: 100%;\n  border-radius: inherit;\n  background: var(--scout-accent);\n  transition: width 160ms ease;\n}\n\n.scout-batch-progress-bar[data-mode="indeterminate"]\n  .scout-batch-progress-fill {\n  width: 38%;\n  animation: scout-progress-indeterminate 1.15s ease-in-out infinite;\n}\n\n.scout-batch-list {\n  margin-top: 8px;\n}\n\n.scout-batch-skeleton {\n  display: grid;\n}\n\n.scout-batch-skeleton-row {\n  display: grid;\n  min-height: 48px;\n  grid-template-columns: 18px minmax(0, 1fr) 42px;\n  gap: 9px;\n  align-items: center;\n  padding: 8px 7px;\n  border-top: 1px solid var(--scout-line);\n}\n\n.scout-batch-skeleton-row:first-child {\n  border-top: 0;\n}\n\n.scout-batch-skeleton-check,\n.scout-batch-skeleton-title,\n.scout-batch-skeleton-meta,\n.scout-batch-skeleton-tail {\n  display: block;\n  border-radius: 4px;\n  background: #e7ebe8;\n  animation: scout-skeleton-pulse 1.1s ease-in-out infinite alternate;\n}\n\n.scout-batch-skeleton-check {\n  width: 15px;\n  height: 15px;\n  border-radius: 4px;\n}\n\n.scout-batch-skeleton-copy {\n  display: grid;\n  gap: 5px;\n}\n\n.scout-batch-skeleton-title {\n  width: min(76%, 180px);\n  height: 9px;\n}\n\n.scout-batch-skeleton-meta {\n  width: min(48%, 120px);\n  height: 7px;\n}\n\n.scout-batch-skeleton-tail {\n  width: 40px;\n  height: 7px;\n}\n\n@keyframes scout-progress-indeterminate {\n  from {\n    transform: translateX(-105%);\n  }\n\n  to {\n    transform: translateX(270%);\n  }\n}\n\n@keyframes scout-skeleton-pulse {\n  from {\n    opacity: 0.5;\n  }\n\n  to {\n    opacity: 0.95;\n  }\n}\n\n.scout-batch-row {\n  display: grid;\n  width: 100%;\n  min-height: 48px;\n  grid-template-columns: 18px minmax(0, 1fr) auto;\n  gap: 9px;\n  align-items: center;\n  padding: 8px 7px;\n  border-top: 1px solid var(--scout-line);\n  border-radius: 0;\n  color: var(--scout-ink);\n  cursor: pointer;\n  transition:\n    background 120ms ease,\n    box-shadow 120ms ease;\n}\n\n.scout-batch-row:first-child {\n  border-top: 0;\n}\n\n.scout-batch-row:hover {\n  border-radius: 6px;\n  background: #f3f6f4;\n  box-shadow: inset 0 0 0 1px var(--scout-line);\n}\n\n.scout-batch-row.is-selected {\n  border-radius: 6px;\n  background: var(--scout-accent-soft);\n  box-shadow: inset 0 0 0 1px #e1a7ba;\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--scout-accent) 35%, white);\n}\n\n.scout-batch-row.is-unmatched {\n  cursor: default;\n  opacity: 0.62;\n}\n\n.scout-batch-checkbox {\n  width: 16px;\n  height: 16px;\n  margin: 0;\n  accent-color: var(--scout-accent);\n  cursor: pointer;\n}\n\n.scout-batch-checkbox:disabled {\n  cursor: not-allowed;\n}\n\n.scout-batch-message {\n  margin: 0;\n  padding: 15px 6px 10px;\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.5;\n  text-align: center;\n}\n\n.scout-batch-status {\n  position: relative;\n  margin: 9px 0 0;\n  padding: 8px 9px 8px 26px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #f6f8f6;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.scout-batch-status::before {\n  position: absolute;\n  top: 9px;\n  left: 9px;\n  width: 9px;\n  height: 9px;\n  border: 2px solid currentColor;\n  border-radius: 999px;\n  content: "";\n}\n\n.scout-batch-status[data-tone="success"] {\n  border-color: #9ed4bf;\n  background: #eff9f4;\n  color: #126b4c;\n}\n\n.scout-batch-status[data-tone="progress"] {\n  border-color: #a9bee9;\n  background: #f0f5ff;\n  color: #2452a8;\n}\n\n.scout-batch-status[data-tone="progress"]::before {\n  border-color: #2452a8;\n  border-right-color: transparent;\n  animation: scout-spin 900ms linear infinite;\n}\n\n.scout-batch-status[data-tone="warning"] {\n  border-color: #e4c477;\n  background: #fff9eb;\n  color: #7d5516;\n}\n\n.scout-batch-status[data-tone="error"] {\n  border-color: #e4a1a8;\n  background: #fff3f4;\n  color: #a32f3d;\n}\n\n.scout-batch-status[hidden] {\n  display: none;\n}\n\n.scout-batch-note {\n  margin: 6px 0 0;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-batch-note[data-tone="warn"] {\n  color: #92631d;\n}\n\n.scout-batch-toolbar {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 9px;\n}\n\n.scout-batch-toolbar .scout-button {\n  min-height: 30px;\n  padding: 5px 9px;\n  font-size: 11px;\n}\n\n.scout-batch-load-more {\n  width: 100%;\n  min-height: 34px;\n  margin-top: 6px;\n  border: 1px dashed var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font: inherit;\n  font-size: 10px;\n}\n\n.scout-batch-load-more:hover {\n  border-color: #9eb7ee;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n}\n\n.scout-suggestions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.scout-suggestion {\n  display: inline-flex;\n  min-height: 28px;\n  max-width: 100%;\n  align-items: center;\n  gap: 6px;\n  padding: 3px 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-ink);\n  cursor: pointer;\n  transition:\n    transform 100ms ease,\n    border-color 120ms ease,\n    background 120ms ease;\n}\n\n.scout-suggestion:hover {\n  border-color: #bdc7c0;\n  background: var(--scout-bg);\n}\n\n.scout-suggestion:active {\n  transform: translateY(1px) scale(0.985);\n  background: var(--scout-accent-soft);\n}\n\n.scout-suggestion-title {\n  overflow: hidden;\n  max-width: 215px;\n  font-size: 11px;\n  font-weight: 650;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-suggestion-source {\n  flex: 0 0 auto;\n  color: var(--scout-muted);\n  font-size: 9px;\n}\n\n.scout-record-head {\n  display: flex;\n  min-width: 0;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n\n.scout-record-head .scout-section-title {\n  flex: 0 0 auto;\n  margin-bottom: 0;\n}\n\n.scout-record-context {\n  display: flex;\n  min-width: 0;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n}\n\n.scout-record-item {\n  min-width: 0;\n  overflow: hidden;\n  color: var(--scout-muted);\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-reselect {\n  display: inline-flex;\n  min-height: 24px;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font-size: 10px;\n  font-weight: 650;\n  transition:\n    transform 100ms ease,\n    border-color 120ms ease,\n    background 120ms ease,\n    color 120ms ease;\n}\n\n.scout-reselect:hover {\n  border-color: #b9caf6;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n}\n\n.scout-reselect:active {\n  transform: scale(0.96);\n}\n\n.scout-reselect .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-record:focus {\n  outline: none;\n}\n\n.scout-record-rating-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-top: 0;\n}\n\n.scout-record-value {\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-rating-options {\n  display: grid;\n  grid-template-columns: repeat(10, minmax(0, 1fr));\n  gap: 3px;\n  margin-top: 6px;\n}\n\n.scout-rating-option {\n  display: grid;\n  min-width: 0;\n  height: 29px;\n  padding: 0;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n  place-items: center;\n  transition:\n    transform 100ms ease,\n    border-color 120ms ease,\n    background 120ms ease,\n    color 120ms ease;\n}\n\n.scout-review {\n  flex: 1;\n  min-height: 112px;\n  margin-top: 10px;\n  padding: 10px 11px;\n  line-height: 1.65;\n  resize: vertical;\n}\n\n.scout-review-display {\n  position: relative;\n  display: block;\n  flex: 1;\n  min-height: 112px;\n  margin: 10px 0 0;\n  padding: 17px 16px 14px 28px;\n  border: 1px solid #d9e2dc;\n  border-left: 3px solid var(--scout-accent);\n  border-radius: 7px;\n  outline: 0;\n  background: linear-gradient(135deg, #f8faf8, #f2f5f2);\n  color: #26312c;\n  cursor: text;\n}\n\n.scout-review-display:hover,\n.scout-review-display:focus-visible {\n  border-color: #b9c9bf;\n  box-shadow: inset 0 0 0 1px rgb(37 99 235 / 8%);\n}\n\n.scout-review-display-mark {\n  position: absolute;\n  top: 1px;\n  left: 9px;\n  color: color-mix(in srgb, var(--scout-accent) 54%, white);\n  font-family: Georgia, "Songti SC", serif;\n  font-size: 32px;\n  line-height: 1;\n}\n\n.scout-review-display-text {\n  display: block;\n  overflow-wrap: anywhere;\n  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;\n  font-size: 15px;\n  font-weight: 500;\n  line-height: 1.72;\n  white-space: pre-wrap;\n}\n\n.scout-rating-option:hover:not(:disabled) {\n  border-color: #9eb7ee;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n}\n\n.scout-rating-option:active:not(:disabled) {\n  transform: scale(0.94);\n}\n\n.scout-rating-option.is-selected {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n  color: #fff;\n}\n\n.scout-rating-option:disabled {\n  cursor: not-allowed;\n  opacity: 0.48;\n}\n\n.scout-record-footer {\n  display: grid;\n  min-width: 0;\n  gap: 7px;\n  margin-top: 9px;\n}\n\n.scout-record-footer .scout-footer-status {\n  min-width: 0;\n  overflow: hidden;\n  padding: 4px 6px;\n  border-radius: 5px;\n  color: var(--scout-muted);\n  font-size: 9px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="progress"] {\n  background: #edf3ff;\n  color: #2452a8;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="success"] {\n  background: #eaf7f1;\n  color: #126b4c;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="warning"] {\n  background: #fff7e7;\n  color: #805713;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="error"] {\n  background: #fff0f2;\n  color: #a32f3d;\n}\n\n.scout-record-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n}\n\n.scout-record-actions .scout-button {\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 10px;\n}\n\n@media (max-width: 520px) {\n  .scout-record-footer {\n    align-items: stretch;\n    flex-direction: column;\n  }\n\n  .scout-record-actions {\n    display: grid;\n    grid-template-columns: 1fr 1fr;\n  }\n\n  .scout-record-actions .scout-button {\n    justify-content: center;\n  }\n}\n\n.scout-record-remote-link {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 9px;\n  color: #1d4ed8;\n  font-size: 10px;\n  font-weight: 650;\n  text-decoration: none;\n}\n\n.scout-record-remote-link:hover {\n  text-decoration: underline;\n}\n\n.scout-record-remote-link .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-record-remote-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px 10px;\n  margin-top: 9px;\n}\n\n.scout-record-remote-bar .scout-record-remote-link {\n  margin-top: 0;\n}\n\n.scout-record-delete-link {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  margin-left: auto;\n  padding: 2px 6px;\n  border: 1px solid transparent;\n  border-radius: 5px;\n  background: transparent;\n  color: #a32f3d;\n  font-size: 10px;\n  font-weight: 650;\n  cursor: pointer;\n  transition:\n    background 120ms ease,\n    border-color 120ms ease,\n    color 120ms ease;\n}\n\n.scout-record-delete-link:hover:not(:disabled) {\n  border-color: #f0c2c7;\n  background: #fff0f2;\n  color: #87212d;\n}\n\n.scout-record-delete-link:disabled {\n  cursor: not-allowed;\n  opacity: 0.48;\n}\n\n.scout-record-delete-link .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-delete-confirm {\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid #e8b4ba;\n  border-radius: 7px;\n  background: #fff5f6;\n  color: #6e1f29;\n  box-shadow: 0 0 0 3px rgb(193 60 60 / 9%);\n}\n\n.scout-delete-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.scout-delete-heading .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n  color: var(--scout-bad);\n}\n\n.scout-delete-summary {\n  margin: 6px 0 8px;\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-delete-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  gap: 8px;\n  align-items: center;\n  padding-top: 6px;\n  border-top: 1px solid #f0cfd3;\n}\n\n.scout-delete-copy {\n  display: grid;\n  min-width: 0;\n  gap: 2px;\n}\n\n.scout-delete-copy strong,\n.scout-delete-copy span,\n.scout-delete-row code {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-delete-copy strong {\n  font-size: 10px;\n}\n\n.scout-delete-copy span,\n.scout-delete-row code {\n  color: #8f3a45;\n  font-size: 9px;\n}\n\n.scout-delete-row code {\n  max-width: 128px;\n}\n\n.scout-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 9px;\n}\n\n.scout-duplicate-warning {\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid #e6c77a;\n  border-radius: 7px;\n  background: #fffaf0;\n  color: #5f4917;\n}\n\n.scout-duplicate-warning[data-kind="existing"] {\n  border-color: #e49b5a;\n  background: #fff5e9;\n  box-shadow: 0 0 0 3px rgb(228 155 90 / 12%);\n}\n\n.scout-duplicate-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.scout-duplicate-heading .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n}\n\n.scout-duplicate-summary {\n  margin: 6px 0 8px;\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-duplicate-list {\n  display: grid;\n  gap: 6px;\n}\n\n.scout-duplicate-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  gap: 8px;\n  align-items: center;\n  padding-top: 6px;\n  border-top: 1px solid #ead9ad;\n}\n\n.scout-duplicate-copy {\n  display: grid;\n  min-width: 0;\n  gap: 2px;\n}\n\n.scout-duplicate-copy strong,\n.scout-duplicate-copy span,\n.scout-duplicate-row code {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-duplicate-copy strong {\n  font-size: 10px;\n}\n\n.scout-duplicate-copy span,\n.scout-duplicate-row code {\n  color: #80672e;\n  font-size: 9px;\n}\n\n.scout-duplicate-row code {\n  max-width: 110px;\n}\n\n.scout-duplicate-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 9px;\n}\n\n.scout-empty {\n  padding: 18px 6px 10px;\n  color: var(--scout-muted);\n  font-size: 12px;\n  text-align: center;\n}\n\n.scout-diagnostics {\n  margin-top: 12px;\n  color: var(--scout-muted);\n  font-size: 11px;\n}\n\n.scout-diagnostics summary {\n  cursor: pointer;\n}\n\n.scout-diagnostics ul {\n  margin: 7px 0 0;\n  padding-left: 18px;\n}\n\n.scout-field {\n  display: grid;\n  gap: 5px;\n  margin-top: 10px;\n}\n\n.scout-field:first-child {\n  margin-top: 0;\n}\n\n.scout-field > span,\n.scout-range-label {\n  color: #3d4641;\n  font-size: 11px;\n  font-weight: 650;\n}\n\n.scout-field-grid {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n}\n\n.scout-switch {\n  display: flex;\n  min-height: 32px;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  padding: 3px 0;\n  font-size: 12px;\n  font-weight: 650;\n}\n\n.scout-switch input {\n  position: relative;\n  width: 34px;\n  height: 19px;\n  flex: 0 0 auto;\n  appearance: none;\n  border: 1px solid #c6ccc8;\n  border-radius: 999px;\n  background: #dfe3df;\n  cursor: pointer;\n  transition: background 120ms ease;\n}\n\n.scout-switch input::after {\n  position: absolute;\n  top: 2px;\n  left: 2px;\n  width: 13px;\n  height: 13px;\n  border-radius: 999px;\n  background: #fff;\n  box-shadow: 0 1px 2px rgb(0 0 0 / 18%);\n  content: "";\n  transition: transform 120ms ease;\n}\n\n.scout-switch input:checked {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n}\n\n.scout-switch input:checked::after {\n  transform: translateX(15px);\n}\n\n.scout-range-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  margin-top: 12px;\n}\n\n.scout-range-head output {\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-range {\n  width: 100%;\n  margin: 5px 0 0;\n  accent-color: var(--scout-accent);\n}\n\n.scout-note {\n  margin: 7px 0 0;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-note[data-tone="good"] {\n  color: #116b49;\n}\n\n.scout-note[data-tone="bad"] {\n  color: #a13c1d;\n}\n\n.scout-onboarding {\n  margin: 10px 0 12px;\n  padding: 10px 11px;\n  border: 1px solid #cdd9f2;\n  border-radius: 7px;\n  background: #f4f7fd;\n}\n\n.scout-onboarding h4 {\n  margin: 0;\n  color: #26334c;\n  font-size: 11px;\n  font-weight: 750;\n}\n\n.scout-onboarding h4 + * {\n  margin-top: 7px;\n}\n\n.scout-onboarding h4:not(:first-child) {\n  margin-top: 11px;\n  padding-top: 10px;\n  border-top: 1px solid #dbe4f5;\n}\n\n.scout-repo-roles {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.scout-repo-role {\n  display: grid;\n  min-width: 0;\n  gap: 3px;\n  padding: 8px;\n  border: 1px solid #d7e1f3;\n  border-radius: 6px;\n  background: #fff;\n}\n\n.scout-repo-role-own {\n  border-color: #bccef0;\n  background: #edf3ff;\n}\n\n.scout-repo-role-label {\n  color: #62708a;\n  font-size: 9px;\n  font-weight: 750;\n}\n\n.scout-repo-role strong {\n  overflow: hidden;\n  color: #25334d;\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-repo-role small {\n  color: #657187;\n  font-size: 9px;\n  line-height: 1.4;\n}\n\n.scout-onboarding ol {\n  margin: 7px 0 9px;\n  padding-left: 18px;\n  color: #4e5c72;\n  font-size: 10px;\n  line-height: 1.55;\n}\n\n.scout-onboarding-actions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.scout-setup-checklist {\n  display: grid;\n  gap: 4px;\n  margin-top: 9px;\n  padding-top: 9px;\n  border-top: 1px solid #dbe4f5;\n}\n\n.scout-setup-step {\n  display: grid;\n  min-height: 25px;\n  grid-template-columns: 14px minmax(0, 1fr) auto;\n  gap: 6px;\n  align-items: center;\n  color: #4e5c72;\n  font-size: 10px;\n}\n\n.scout-setup-step .lucide {\n  width: 13px;\n  height: 13px;\n  color: #9aa5b8;\n}\n\n.scout-setup-state {\n  overflow: hidden;\n  max-width: 150px;\n  color: #7d879a;\n  font-size: 9px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-setup-step[data-state="ready"] .lucide,\n.scout-setup-step[data-state="ready"] .scout-setup-state {\n  color: #16845b;\n}\n\n.scout-setup-step[data-state="bad"] .lucide,\n.scout-setup-step[data-state="bad"] .scout-setup-state {\n  color: #b33245;\n}\n\n.scout-setup-step[data-state="bad"] {\n  color: #913044;\n}\n\n.scout-setup-summary {\n  margin: 2px 0 0;\n  color: #52627d;\n  font-size: 9px;\n  font-weight: 700;\n}\n\n.scout-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;\n  border-top: 1px solid var(--scout-line);\n  background: var(--scout-bg);\n}\n\n.scout-footer-status {\n  overflow: hidden;\n  color: var(--scout-muted);\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-footer-actions {\n  display: flex;\n  flex: 0 0 auto;\n  gap: 6px;\n}\n\n.scout-toast {\n  position: absolute;\n  right: 10px;\n  bottom: 10px;\n  left: 10px;\n  display: grid;\n  max-height: min(190px, calc(100% - 20px));\n  grid-template-columns: 22px minmax(0, 1fr) 22px;\n  gap: 9px;\n  align-items: start;\n  overflow: auto;\n  padding: 10px;\n  border: 1px solid rgb(255 255 255 / 18%);\n  border-radius: 8px;\n  background: #17201b;\n  color: #fff;\n  font-size: 11px;\n  box-shadow: 0 10px 28px rgb(0 0 0 / 26%);\n  animation: scout-toast-in 160ms ease-out;\n  z-index: 8;\n}\n\n.scout-toast::after {\n  position: absolute;\n  right: 0;\n  bottom: 0;\n  left: 0;\n  height: 2px;\n  background: currentColor;\n  content: "";\n  opacity: 0.42;\n  transform-origin: left;\n}\n\n.scout-toast[data-auto-dismiss="true"]::after {\n  animation: scout-toast-progress var(--scout-toast-duration) linear forwards;\n}\n\n.scout-toast[data-tone="success"] {\n  border-color: #2d9d76;\n  background: #0f3d2e;\n}\n\n.scout-toast[data-tone="warning"] {\n  border-color: #d8a441;\n  background: #49330f;\n}\n\n.scout-toast[data-tone="error"] {\n  border-color: #e16d78;\n  background: #4b1720;\n}\n\n.scout-toast[data-tone="progress"] {\n  border-color: #7295e5;\n  background: #142b55;\n}\n\n.scout-toast-icon {\n  display: grid;\n  width: 22px;\n  height: 22px;\n  border-radius: 999px;\n  background: rgb(255 255 255 / 10%);\n  place-items: center;\n}\n\n.scout-toast-icon .lucide {\n  width: 15px;\n  height: 15px;\n  stroke-width: 2.25;\n}\n\n.scout-toast-copy {\n  min-width: 0;\n}\n\n.scout-toast-title,\n.scout-toast-message {\n  display: block;\n  overflow-wrap: anywhere;\n}\n\n.scout-toast-title {\n  margin: 0 0 2px;\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n.scout-toast-message {\n  margin: 0;\n  color: rgb(255 255 255 / 78%);\n  line-height: 1.55;\n  white-space: pre-wrap;\n}\n\n.scout-toast-close {\n  display: grid;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: rgb(255 255 255 / 70%);\n  cursor: pointer;\n  place-items: center;\n}\n\n.scout-toast-close:hover {\n  background: rgb(255 255 255 / 12%);\n  color: #fff;\n}\n\n.scout-toast-close .lucide {\n  width: 13px;\n  height: 13px;\n}\n\n@keyframes scout-toast-in {\n  from {\n    opacity: 0;\n    transform: translateY(5px);\n  }\n\n  to {\n    opacity: 1;\n    transform: translateY(0);\n  }\n}\n\n@keyframes scout-toast-progress {\n  from {\n    transform: scaleX(1);\n  }\n\n  to {\n    transform: scaleX(0);\n  }\n}\n\n@media (max-width: 520px) {\n  .scout-root {\n    right: 12px;\n    bottom: 12px;\n  }\n\n  .scout-launcher {\n    right: 12px;\n    bottom: 12px;\n  }\n\n  .scout-launcher[data-site-mode="passive"] {\n    right: 0;\n    bottom: 0;\n  }\n\n  .scout-panel {\n    right: 12px;\n    bottom: 64px;\n    left: 12px;\n    width: auto;\n    height: min(720px, calc(100vh - 84px));\n    min-width: 0;\n    max-height: calc(100vh - 84px);\n  }\n\n  .scout-resize-handle {\n    display: none;\n  }\n\n  .scout-settings-window {\n    width: calc(100vw - 24px);\n    max-height: calc(100vh - 24px);\n  }\n\n  .scout-repo-roles {\n    grid-template-columns: 1fr;\n  }\n\n  .scout-setup-state {\n    max-width: 120px;\n  }\n}\n\n@container scout-panel (max-width: 380px) {\n  .scout-record-footer {\n    align-items: stretch;\n    flex-direction: column;\n  }\n\n  .scout-record-actions {\n    display: grid;\n    grid-template-columns: 1fr 1fr;\n  }\n\n  .scout-record-actions .scout-button {\n    justify-content: center;\n  }\n}\n\n@media (prefers-color-scheme: dark) {\n  :host {\n    --scout-bg: #eef0ed;\n    --scout-panel: #ffffff;\n    --scout-ink: #161917;\n    --scout-muted: #66706a;\n    --scout-line: #dfe3df;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  * {\n    scroll-behavior: auto !important;\n    transition: none !important;\n    animation-duration: 0.01ms !important;\n    animation-iteration-count: 1 !important;\n  }\n}\n\n.scout-mode-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-top: 8px;\n  margin-bottom: 8px;\n}\n\n.scout-mode-switch {\n  display: inline-grid;\n  grid-template-columns: repeat(2, minmax(0, auto));\n  padding: 2px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #f1f5f9;\n  gap: 2px;\n}\n\n.scout-mode-option {\n  min-height: 25px;\n  padding: 2px 10px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font-size: 11px;\n  font-weight: 600;\n  transition:\n    background 120ms ease,\n    color 120ms ease,\n    box-shadow 120ms ease;\n}\n\n.scout-mode-option.is-selected {\n  background: #fff;\n  color: var(--scout-ink);\n  box-shadow: 0 1px 2px rgb(15 23 42 / 8%);\n}\n\n.scout-mode-option[data-mode="watching"].is-selected {\n  color: #0f766e;\n}\n\n.scout-mode-option:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.scout-mode-hint {\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.3;\n  text-align: right;\n}\n\n.scout-mode-hint[data-tone="watching"] {\n  color: #0f766e;\n  font-weight: 600;\n}\n\n.scout-mode-hint[data-tone="locked"] {\n  color: #b45309;\n}\n\n.scout-watching-banner {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 8px;\n  padding: 7px 9px;\n  border: 1px solid #99f6e4;\n  border-radius: 6px;\n  background: #f0fdfa;\n  color: #115e59;\n  font-size: 11px;\n}\n\n.scout-watching-banner[hidden] {\n  display: none;\n}\n\n.scout-watching-banner-copy {\n  display: inline-flex;\n  min-width: 0;\n  align-items: center;\n  gap: 6px;\n  font-weight: 600;\n}\n\n.scout-watching-banner-copy .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n  color: #0f766e;\n}\n\n.scout-watching-banner-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-quick-archive {\n  min-height: 26px;\n  flex: 0 0 auto;\n  padding: 3px 9px;\n  border-color: #0f766e;\n  background: #0f766e;\n  color: #fff;\n  font-size: 11px;\n}\n\n.scout-quick-archive:hover:not(:disabled) {\n  border-color: #115e59;\n  background: #115e59;\n  color: #fff;\n}\n\n.scout-watching-banner.is-plan-to-watch {\n  border-color: #f3d17a;\n  background: #fef9ec;\n  color: #8a5a00;\n}\n\n.scout-episode-row {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  margin-bottom: 8px;\n  padding: 7px 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #f8fafc;\n}\n\n.scout-episode-row.is-plan-to-watch {\n  border-color: #f3d17a;\n  background: #fffcf4;\n}\n\n.scout-episode-row[hidden] {\n  display: none;\n}\n\n.scout-episode-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.scout-episode-meta {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  min-width: 0;\n}\n\n.scout-episode-value {\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n.scout-episode-value.is-plan-to-watch {\n  display: inline-flex;\n  align-items: center;\n  padding: 1px 7px;\n  border: 1px solid #f0c969;\n  border-radius: 999px;\n  background: #fef3c7;\n  color: #8a5a00;\n  font-size: 11px;\n  font-weight: 700;\n}\n\n.scout-episode-controls {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  flex: 0 0 auto;\n}\n\n.scout-episode-quick-next,\n.scout-episode-toggle {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 3px;\n  height: 26px;\n  padding: 0 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 11px;\n  font-weight: 600;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;\n}\n\n.scout-episode-row.is-plan-to-watch .scout-episode-quick-next {\n  border-color: #0f766e;\n  background: #f0fdfa;\n  color: #0f766e;\n}\n\n.scout-episode-quick-next:hover:not(:disabled),\n.scout-episode-toggle:hover:not(:disabled),\n.scout-episode-row.is-picker-open .scout-episode-toggle {\n  border-color: #0f766e;\n  color: #0f766e;\n  background: #f0fdfa;\n}\n\n.scout-episode-quick-next:disabled,\n.scout-episode-toggle:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.scout-episode-quick-next .lucide,\n.scout-episode-toggle .lucide {\n  width: 12px;\n  height: 12px;\n  transition: transform 150ms ease;\n}\n\n.scout-episode-row.is-picker-open .scout-episode-toggle .lucide {\n  transform: rotate(180deg);\n}\n\n.scout-episode-picker {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding-top: 8px;\n  border-top: 1px dashed var(--scout-line);\n}\n\n.scout-episode-picker[hidden] {\n  display: none;\n}\n\n.scout-episode-picker-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.scout-episode-quick-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.scout-episode-chip {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 2px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-weight: 500;\n  cursor: pointer;\n}\n\n.scout-episode-chip .lucide {\n  width: 11px;\n  height: 11px;\n}\n\n.scout-episode-chip:hover:not(:disabled) {\n  border-color: #0f766e;\n  color: #0f766e;\n}\n\n.scout-episode-chip.is-plan-to-watch-chip:hover:not(:disabled) {\n  border-color: #c2850c;\n  color: #8a5a00;\n  background: #fef9ec;\n}\n\n.scout-episode-chip.is-selected {\n  border-color: #0f766e;\n  background: #0f766e;\n  color: #fff;\n  font-weight: 600;\n}\n\n.scout-episode-chip.is-plan-to-watch-chip.is-selected {\n  border-color: #b7791f;\n  background: #d69e2e;\n  color: #fff;\n}\n\n.scout-episode-chip:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.scout-episode-jump {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  color: var(--scout-muted);\n  font-size: 11px;\n}\n\n.scout-episode-input {\n  width: 52px;\n  height: 24px;\n  padding: 0 5px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n  appearance: textfield;\n  -moz-appearance: textfield;\n}\n\n.scout-episode-input::-webkit-outer-spin-button,\n.scout-episode-input::-webkit-inner-spin-button {\n  -webkit-appearance: none;\n  margin: 0;\n}\n\n.scout-episode-input:focus {\n  outline: none;\n  border-color: #0f766e;\n  box-shadow: 0 0 0 2px rgb(15 118 110 / 15%);\n}\n\n.scout-episode-input[aria-invalid="true"] {\n  border-color: var(--scout-bad);\n}\n\n.scout-episode-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 5px;\n}\n\n.scout-episode-tile {\n  height: 28px;\n  padding: 0 2px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;\n}\n\n.scout-episode-tile:hover:not(:disabled) {\n  border-color: #0f766e;\n  color: #0f766e;\n}\n\n.scout-episode-tile.is-watched {\n  border-color: #99f6e4;\n  background: #f0fdfa;\n  color: #0f766e;\n}\n\n.scout-episode-tile.is-selected {\n  border-color: #0f766e;\n  background: #0f766e;\n  color: #fff;\n  font-weight: 700;\n}\n\n.scout-episode-tile:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.scout-episode-pager {\n  display: grid;\n  grid-template-columns: auto minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 6px;\n}\n\n.scout-episode-pager[hidden] {\n  display: none;\n}\n\n.scout-episode-page-btn {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  height: 25px;\n  padding: 0 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.scout-episode-page-btn .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-episode-page-btn:hover:not(:disabled) {\n  border-color: #0f766e;\n  color: #0f766e;\n}\n\n.scout-episode-page-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.scout-episode-page-select {\n  height: 25px;\n  padding: 0 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n.scout-episode-source {\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.scout-manga-note {\n  margin-top: 10px;\n  padding: 6px 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 8px;\n  background: var(--scout-panel);\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n.scout-manga-note[hidden] {\n  display: none;\n}\n\n.scout-result-head.has-cover .scout-manga-note {\n  grid-column: 1 / -1;\n  margin-top: 0;\n}\n\n.scout-manga-main {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 6px;\n}\n\n.scout-manga-trigger {\n  display: inline-flex;\n  flex: 1 1 auto;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 7px;\n  min-width: 0;\n  padding: 2px 5px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--scout-ink);\n  text-align: left;\n  cursor: pointer;\n  transition: background-color 140ms ease, color 140ms ease;\n}\n\n.scout-manga-trigger:hover,\n.scout-manga-trigger:focus-visible {\n  background: var(--scout-bg);\n}\n\n.scout-manga-trigger.is-copied {\n  background: rgb(22 132 91 / 10%);\n}\n\n.scout-manga-label {\n  display: inline-flex;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 4px;\n  color: var(--scout-good);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.scout-manga-label svg {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-manga-summary {\n  color: var(--scout-ink);\n  font-size: 11.5px;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  overflow-wrap: anywhere;\n}\n\n.scout-manga-copy-hint {\n  display: inline-flex;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 3px;\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-weight: 500;\n  opacity: 0.72;\n  transition: opacity 140ms ease, color 140ms ease;\n}\n\n.scout-manga-copy-hint svg {\n  width: 10.5px;\n  height: 10.5px;\n}\n\n.scout-manga-trigger:hover .scout-manga-copy-hint,\n.scout-manga-trigger:focus-visible .scout-manga-copy-hint {\n  opacity: 1;\n  color: var(--scout-ink);\n}\n\n.scout-manga-trigger.is-copied .scout-manga-copy-hint {\n  opacity: 1;\n  color: var(--scout-good);\n}\n\n.scout-manga-links {\n  display: inline-flex;\n  flex: 0 0 auto;\n  flex-wrap: wrap;\n  gap: 4px;\n  margin-left: auto;\n}\n\n.scout-manga-links[hidden] {\n  display: none;\n}\n\n.scout-manga-link {\n  padding: 2px 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 999px;\n  background: transparent;\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-weight: 500;\n  text-decoration: none;\n  transition: border-color 140ms ease, color 140ms ease;\n}\n\n.scout-manga-link:hover {\n  border-color: var(--scout-ink);\n  color: var(--scout-ink);\n}\n\n.scout-manga-range {\n  margin-top: 3px;\n  padding: 0 5px;\n  color: var(--scout-muted);\n  font-size: 10.5px;\n  overflow-wrap: anywhere;\n}\n\n.scout-manga-range[hidden] {\n  display: none;\n}\n\n.scout-textarea {\n  width: 100%;\n  min-height: 58px;\n  padding: 7px 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 12px;\n  line-height: 1.5;\n  resize: vertical;\n}\n\n.scout-manga-details {\n  margin-top: 8px;\n  padding: 8px 10px;\n  border: 1px solid var(--scout-line);\n  border-radius: 7px;\n  background: var(--scout-bg);\n}\n\n.scout-manga-details > summary {\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-weight: 600;\n  cursor: pointer;\n}\n\n.scout-manga-details[open] > summary {\n  margin-bottom: 8px;\n}\n';
+  var panel_default = ':host {\n  all: initial;\n  --scout-bg: #f7f7f4;\n  --scout-panel: #ffffff;\n  --scout-ink: #161917;\n  --scout-muted: #66706a;\n  --scout-line: #dfe3df;\n  --scout-accent: #2563eb;\n  --scout-accent-soft: #e8efff;\n  --scout-good: #16845b;\n  --scout-warn: #b66a16;\n  --scout-bad: #c13c3c;\n  --scout-shadow: 0 18px 48px rgb(18 25 21 / 18%);\n  color: var(--scout-ink);\n  font-family:\n    Inter, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui,\n    sans-serif;\n  font-size: 14px;\n  line-height: 1.5;\n}\n\n.scout-launcher[data-page-kind="bilibili-follow"],\n.scout-panel[data-page-kind="bilibili-follow"] {\n  --scout-accent: #e45886;\n  --scout-accent-soft: #fff0f5;\n  --scout-good: #be3e6a;\n}\n\n* {\n  box-sizing: border-box;\n}\n\nbutton,\ninput,\nselect,\ntextarea {\n  font: inherit;\n}\n\nbutton {\n  color: inherit;\n  -webkit-tap-highlight-color: transparent;\n}\n\n.scout-root {\n  position: fixed;\n  right: 20px;\n  bottom: 20px;\n  z-index: 2147483646;\n}\n\n.scout-launcher {\n  position: fixed;\n  right: 20px;\n  bottom: 20px;\n  display: grid;\n  width: 44px;\n  height: 44px;\n  padding: 0;\n  border: 1px solid rgb(255 255 255 / 22%);\n  border-radius: 9px;\n  background: #17201b;\n  color: #fff;\n  box-shadow: 0 8px 26px rgb(10 15 12 / 28%);\n  cursor: grab;\n  place-items: center;\n  touch-action: none;\n  user-select: none;\n  transition:\n    transform 140ms ease,\n    background 140ms ease,\n    width 140ms ease,\n    height 140ms ease,\n    border-radius 140ms ease;\n}\n\n.scout-launcher:hover {\n  background: #25312a;\n  transform: translateY(-1px);\n}\n\n.scout-launcher[data-page-kind="bilibili-follow"] {\n  border-color: rgb(255 255 255 / 42%);\n  background: #9f2f58;\n  box-shadow: 0 9px 28px rgb(133 31 70 / 34%);\n}\n\n.scout-launcher[data-page-kind="bilibili-follow"]:hover {\n  background: #b43a67;\n}\n\n.scout-launcher:active {\n  transform: translateY(1px) scale(0.98);\n}\n\n.scout-launcher.is-dragging {\n  cursor: grabbing;\n  transform: none;\n  transition: none;\n}\n\n.scout-launcher-label {\n  display: none;\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0;\n  line-height: 1;\n  writing-mode: vertical-rl;\n}\n\n.scout-launcher.is-side-docked {\n  display: flex;\n  width: 24px;\n  height: 64px;\n  flex-direction: column;\n  gap: 4px;\n  padding: 5px 2px;\n}\n\n.scout-launcher[data-site-mode="passive"] {\n  width: 21px;\n  height: 56px;\n  border-color: rgb(255 255 255 / 16%);\n  border-radius: 7px 0 0 7px;\n  opacity: 0.62;\n  transform: translateX(3px);\n}\n\n.scout-launcher[data-site-mode="passive"]:hover,\n.scout-launcher[data-site-mode="passive"]:focus-visible {\n  opacity: 1;\n  transform: translateX(0);\n}\n\n.scout-launcher.is-side-docked .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n}\n\n.scout-launcher.is-side-docked .scout-launcher-label {\n  display: block;\n  font-size: 9px;\n}\n\n.scout-launcher.is-docked-left {\n  border-radius: 0 8px 8px 0;\n}\n\n.scout-launcher.is-docked-right {\n  border-radius: 8px 0 0 8px;\n}\n\n.scout-launcher.is-side-docked .scout-launcher-dot {\n  top: 3px;\n  right: 2px;\n  width: 8px;\n  height: 8px;\n}\n\n.scout-root button:focus-visible,\n.scout-root input:focus-visible,\n.scout-root select:focus-visible,\n.scout-root textarea:focus-visible {\n  outline: 2px solid var(--scout-accent);\n  outline-offset: 2px;\n}\n\n.scout-launcher .lucide {\n  width: 21px;\n  height: 21px;\n}\n\n.scout-launcher-dot {\n  position: absolute;\n  top: -3px;\n  right: -3px;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 999px;\n  background: var(--scout-muted);\n}\n\n.scout-launcher-dot[data-tone="good"] {\n  background: var(--scout-good);\n}\n\n.scout-launcher-dot[data-tone="warn"] {\n  background: var(--scout-warn);\n}\n\n.scout-launcher-dot[data-tone="bad"] {\n  background: var(--scout-bad);\n}\n\n.scout-panel {\n  position: fixed;\n  right: 20px;\n  bottom: 64px;\n  display: flex;\n  overflow: hidden;\n  width: min(420px, calc(100vw - 24px));\n  height: min(680px, calc(100vh - 96px));\n  min-width: 340px;\n  min-height: 420px;\n  max-width: calc(100vw - 24px);\n  max-height: calc(100vh - 24px);\n  flex-direction: column;\n  border: 1px solid var(--scout-line);\n  border-radius: 12px;\n  background: var(--scout-panel);\n  box-shadow: var(--scout-shadow);\n  container-name: scout-panel;\n  container-type: inline-size;\n}\n\n.scout-panel-header {\n  cursor: grab;\n  touch-action: none;\n}\n\n.scout-panel.is-dragging,\n.scout-panel.is-dragging .scout-panel-header {\n  cursor: grabbing;\n  user-select: none;\n}\n\n.scout-panel.is-dragging .scout-panel-header {\n  background: var(--scout-bg);\n}\n\n.scout-panel.is-resizing,\n.scout-panel.is-resizing * {\n  cursor: nwse-resize !important;\n  user-select: none;\n}\n\n.scout-resize-handle {\n  position: absolute;\n  right: 2px;\n  bottom: 2px;\n  z-index: 5;\n  width: 25px;\n  height: 25px;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  cursor: nwse-resize;\n  touch-action: none;\n}\n\n.scout-resize-handle::before,\n.scout-resize-handle::after {\n  position: absolute;\n  right: 5px;\n  bottom: 5px;\n  width: 10px;\n  height: 10px;\n  border-right: 2px solid #9aa39d;\n  border-bottom: 2px solid #9aa39d;\n  content: "";\n}\n\n.scout-resize-handle::after {\n  right: 9px;\n  bottom: 9px;\n  width: 5px;\n  height: 5px;\n  opacity: 0.55;\n}\n\n.scout-drag-indicator {\n  display: inline-grid;\n  width: 24px;\n  height: 30px;\n  flex: 0 0 auto;\n  color: #98a09b;\n  place-items: center;\n}\n\n.scout-drag-indicator .lucide {\n  width: 16px;\n  height: 16px;\n}\n\n.scout-dock-button:hover {\n  color: var(--scout-accent);\n}\n\n.scout-settings-backdrop {\n  position: fixed;\n  z-index: 2147483645;\n  inset: 0;\n  background: rgb(12 18 14 / 24%);\n}\n\n.scout-cover-viewer {\n  position: fixed;\n  z-index: 2147483647;\n  display: grid;\n  padding: 28px;\n  background: rgb(7 11 9 / 88%);\n  cursor: zoom-out;\n  inset: 0;\n  place-items: center;\n}\n\n.scout-cover-viewer-image {\n  display: block;\n  width: auto;\n  max-width: min(92vw, 900px);\n  height: auto;\n  max-height: min(84vh, 1100px);\n  border: 1px solid rgb(255 255 255 / 24%);\n  border-radius: 10px;\n  object-fit: contain;\n  box-shadow: 0 30px 90px rgb(0 0 0 / 50%);\n  cursor: default;\n}\n\n.scout-cover-viewer-title {\n  position: absolute;\n  right: 28px;\n  bottom: 18px;\n  left: 28px;\n  margin: 0;\n  color: rgb(255 255 255 / 72%);\n  font-size: 12px;\n  text-align: center;\n}\n\n.scout-cover-viewer-close {\n  position: absolute;\n  top: 18px;\n  right: 18px;\n  border-color: rgb(255 255 255 / 28%);\n  background: rgb(15 22 18 / 76%);\n  color: #fff;\n  cursor: pointer;\n}\n\n.scout-settings-window {\n  position: fixed;\n  top: 50%;\n  left: 50%;\n  z-index: 2147483647;\n  display: flex;\n  overflow: hidden;\n  width: min(430px, calc(100vw - 24px));\n  max-height: min(780px, calc(100vh - 48px));\n  flex-direction: column;\n  border: 1px solid var(--scout-line);\n  border-radius: 12px;\n  background: var(--scout-panel);\n  box-shadow: var(--scout-shadow);\n  transform: translate(-50%, -50%);\n}\n\n.scout-panel[hidden],\n.scout-settings-window[hidden],\n.scout-settings-backdrop[hidden],\n.scout-view[hidden],\n[hidden] {\n  display: none !important;\n}\n\n.scout-header {\n  display: flex;\n  min-height: 54px;\n  align-items: center;\n  gap: 10px;\n  padding: 10px 12px;\n  border-bottom: 1px solid var(--scout-line);\n}\n\n.scout-brand-mark {\n  display: grid;\n  width: 30px;\n  height: 30px;\n  flex: 0 0 auto;\n  border-radius: 7px;\n  background: #17201b;\n  color: #fff;\n  place-items: center;\n}\n\n.scout-panel[data-page-kind="bilibili-follow"] .scout-brand-mark {\n  background: #9f2f58;\n}\n\n.scout-panel[data-page-kind="bilibili-follow"] .scout-section-title .lucide {\n  color: #c74574;\n}\n\n.scout-brand-mark .lucide {\n  width: 17px;\n  height: 17px;\n}\n\n.scout-brand {\n  min-width: 0;\n  flex: 1;\n}\n\n.scout-brand-title {\n  overflow: hidden;\n  margin: 0;\n  font-size: 14px;\n  font-weight: 700;\n  letter-spacing: 0;\n  line-height: 1.25;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-brand-state {\n  overflow: hidden;\n  margin: 2px 0 0;\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.3;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-icon-button {\n  display: inline-grid;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  flex: 0 0 auto;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  cursor: pointer;\n  place-items: center;\n}\n\n.scout-icon-button:hover {\n  border-color: var(--scout-line);\n  background: var(--scout-bg);\n}\n\n.scout-icon-button .lucide {\n  width: 16px;\n  height: 16px;\n}\n\n.scout-body {\n  overflow: auto;\n  min-height: 0;\n  flex: 1;\n  overscroll-behavior: contain;\n}\n\n.scout-view {\n  padding: 14px;\n}\n\n.scout-result-head {\n  padding: 4px 2px 13px;\n  border-bottom: 1px solid var(--scout-line);\n}\n\n.scout-result-head.has-cover {\n  display: grid;\n  grid-template-columns: clamp(96px, 29%, 148px) minmax(0, 1fr);\n  gap: 14px;\n  align-items: start;\n}\n\n.scout-result-copy {\n  min-width: 0;\n}\n\n.scout-cover {\n  display: block;\n  overflow: hidden;\n  width: 100%;\n  padding: 0;\n  aspect-ratio: 3 / 4;\n  border: 1px solid var(--scout-line);\n  border-radius: 8px;\n  background: var(--scout-bg);\n  cursor: zoom-in;\n  box-shadow: 0 8px 20px rgb(19 28 23 / 12%);\n  transition:\n    transform 140ms ease,\n    box-shadow 140ms ease;\n}\n\n.scout-cover:hover:not(:disabled) {\n  transform: translateY(-1px);\n  box-shadow: 0 12px 26px rgb(19 28 23 / 18%);\n}\n\n.scout-cover-image {\n  display: block;\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n}\n\n.scout-eyebrow {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 7px;\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-weight: 700;\n  letter-spacing: 0.02em;\n}\n\n.scout-confidence {\n  display: inline-flex;\n  align-items: center;\n  min-height: 19px;\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n  font-size: 10px;\n  font-weight: 700;\n  letter-spacing: 0;\n}\n\n.scout-confidence[data-tone="good"] {\n  background: #e5f5ed;\n  color: #116b49;\n}\n\n.scout-confidence[data-tone="warn"] {\n  background: #fff1df;\n  color: #8a4c0a;\n}\n\n.scout-title {\n  margin: 0;\n  font-size: 23px;\n  font-weight: 760;\n  letter-spacing: 0;\n  line-height: 1.2;\n  overflow-wrap: anywhere;\n}\n\n.scout-subtitle {\n  margin: 7px 0 0;\n  color: var(--scout-muted);\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n\n.scout-actions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 7px;\n  margin-top: 12px;\n}\n\n.scout-button {\n  display: inline-flex;\n  min-height: 32px;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  padding: 5px 10px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-weight: 650;\n  text-decoration: none;\n  cursor: pointer;\n  transition:\n    transform 110ms ease,\n    border-color 110ms ease,\n    background 110ms ease,\n    box-shadow 110ms ease;\n}\n\n.scout-button:hover {\n  background: var(--scout-bg);\n}\n\n.scout-button:active:not(:disabled) {\n  transform: translateY(1px) scale(0.98);\n}\n\n.scout-button.is-confirmed {\n  animation: scout-confirm 420ms ease;\n}\n\n.scout-button[data-variant="primary"] {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n  color: #fff;\n}\n\n.scout-button[data-variant="primary"]:hover {\n  background: #1d4fd0;\n}\n\n.scout-button[data-variant="danger"] {\n  border-color: var(--scout-bad);\n  background: var(--scout-bad);\n  color: #fff;\n}\n\n.scout-button[data-variant="danger"]:hover:not(:disabled) {\n  border-color: #a62f2f;\n  background: #a62f2f;\n}\n\n.scout-button:disabled {\n  cursor: not-allowed;\n  opacity: 0.48;\n}\n\n.scout-button .lucide {\n  width: 14px;\n  height: 14px;\n}\n\n.scout-spin {\n  animation: scout-spin 900ms linear infinite;\n}\n\n.scout-button.is-loading .lucide {\n  animation: scout-spin 900ms linear infinite;\n}\n\n@keyframes scout-confirm {\n  0% {\n    box-shadow: 0 0 0 0 rgb(37 99 235 / 32%);\n  }\n\n  100% {\n    box-shadow: 0 0 0 8px rgb(37 99 235 / 0%);\n  }\n}\n\n@keyframes scout-spin {\n  to {\n    transform: rotate(360deg);\n  }\n}\n\n.scout-search {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  margin-top: 12px;\n}\n\n.scout-search-field {\n  position: relative;\n  flex: 1;\n  min-width: 0;\n}\n\n.scout-search-field > .lucide {\n  position: absolute;\n  top: 50%;\n  left: 10px;\n  width: 15px;\n  height: 15px;\n  color: var(--scout-muted);\n  pointer-events: none;\n  transform: translateY(-50%);\n}\n\n.scout-search .scout-button {\n  flex-shrink: 0;\n  min-height: 34px;\n}\n\n.scout-search input,\n.scout-field input,\n.scout-field select,\n.scout-review {\n  width: 100%;\n  min-height: 34px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #fff;\n  color: var(--scout-ink);\n}\n\n.scout-search input {\n  padding: 6px 9px 6px 32px;\n}\n\n.scout-field input,\n.scout-field select {\n  padding: 6px 9px;\n}\n\n.scout-field input::placeholder {\n  color: #929a95;\n}\n\n.scout-review {\n  min-height: 82px;\n  margin-top: 10px;\n  padding: 8px 9px;\n  line-height: 1.5;\n  resize: vertical;\n}\n\n.scout-review:disabled {\n  cursor: not-allowed;\n  opacity: 0.6;\n}\n\n.scout-evidence {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  margin-top: 9px;\n}\n\n.scout-evidence-item {\n  display: inline-flex;\n  min-height: 22px;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: var(--scout-bg);\n  color: #4e5752;\n  font-size: 10px;\n  font-weight: 650;\n}\n\n.scout-evidence-item .lucide {\n  width: 12px;\n  height: 12px;\n  color: var(--scout-muted);\n}\n\n.scout-section {\n  padding: 14px 0;\n  border-top: 1px solid var(--scout-line);\n}\n\n.scout-section:first-child {\n  padding-top: 0;\n  border-top: 0;\n}\n\n.scout-section-title {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin: 0 0 10px;\n  font-size: 12px;\n  font-weight: 750;\n  letter-spacing: 0;\n}\n\n.scout-section-title .lucide {\n  width: 15px;\n  height: 15px;\n  color: var(--scout-muted);\n}\n\n.scout-list {\n  display: grid;\n  gap: 0;\n  margin: 7px 0 0;\n}\n\n.scout-list-row {\n  display: grid;\n  width: 100%;\n  min-height: 48px;\n  grid-template-columns: minmax(0, 1fr) auto;\n  gap: 10px;\n  align-items: center;\n  padding: 8px 7px;\n  border: 0;\n  border-top: 1px solid var(--scout-line);\n  border-radius: 0;\n  background: transparent;\n  color: var(--scout-ink);\n  font: inherit;\n  text-align: left;\n  transition:\n    transform 100ms ease,\n    background 120ms ease,\n    box-shadow 120ms ease;\n}\n\n.scout-list-row:first-child {\n  border-top: 0;\n}\n\nbutton.scout-list-row {\n  cursor: pointer;\n}\n\nbutton.scout-list-row:hover {\n  border-radius: 6px;\n  background: #f3f6f4;\n  box-shadow: inset 0 0 0 1px var(--scout-line);\n}\n\nbutton.scout-list-row:active {\n  transform: scale(0.988);\n  background: var(--scout-accent-soft);\n}\n\n.scout-list-row.is-selected {\n  border-radius: 6px;\n  background: var(--scout-accent-soft);\n  box-shadow: inset 0 0 0 1px #b9caf6;\n}\n\n.scout-list-copy {\n  min-width: 0;\n}\n\n.scout-list-title {\n  overflow: hidden;\n  font-size: 12px;\n  font-weight: 650;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-list-meta {\n  overflow: hidden;\n  margin-top: 2px;\n  color: var(--scout-muted);\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-score {\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-row-tail {\n  display: inline-flex;\n  min-width: 48px;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 4px;\n}\n\n.scout-row-check {\n  display: inline-grid;\n  width: 17px;\n  height: 17px;\n  border-radius: 999px;\n  background: var(--scout-accent);\n  color: #fff;\n  opacity: 0;\n  place-items: center;\n  transform: scale(0.7);\n  transition:\n    opacity 120ms ease,\n    transform 120ms ease;\n}\n\n.scout-row-check .lucide {\n  width: 11px;\n  height: 11px;\n  stroke-width: 3;\n}\n\n.scout-list-row.is-selected .scout-row-check {\n  opacity: 1;\n  transform: scale(1);\n}\n\n.scout-batch-heading {\n  display: flex;\n  min-width: 0;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n\n.scout-batch-heading .scout-section-title {\n  min-width: 0;\n  margin-bottom: 0;\n}\n\n.scout-batch-heading .scout-section-title span {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-batch-summary {\n  flex: 0 0 auto;\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-batch-progress {\n  margin-top: 9px;\n  padding: 8px 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #fafbfa;\n}\n\n.scout-batch-progress-copy {\n  display: flex;\n  min-width: 0;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  color: var(--scout-muted);\n  font-size: 10px;\n}\n\n.scout-batch-progress-label {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-batch-progress-value {\n  flex: 0 0 auto;\n  color: var(--scout-ink);\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-batch-progress-bar {\n  position: relative;\n  overflow: hidden;\n  height: 4px;\n  margin-top: 7px;\n  border-radius: 999px;\n  background: #e7ebe8;\n}\n\n.scout-batch-progress-fill {\n  display: block;\n  height: 100%;\n  border-radius: inherit;\n  background: var(--scout-accent);\n  transition: width 160ms ease;\n}\n\n.scout-batch-progress-bar[data-mode="indeterminate"]\n  .scout-batch-progress-fill {\n  width: 38%;\n  animation: scout-progress-indeterminate 1.15s ease-in-out infinite;\n}\n\n.scout-batch-list {\n  margin-top: 8px;\n}\n\n.scout-batch-skeleton {\n  display: grid;\n}\n\n.scout-batch-skeleton-row {\n  display: grid;\n  min-height: 48px;\n  grid-template-columns: 18px minmax(0, 1fr) 42px;\n  gap: 9px;\n  align-items: center;\n  padding: 8px 7px;\n  border-top: 1px solid var(--scout-line);\n}\n\n.scout-batch-skeleton-row:first-child {\n  border-top: 0;\n}\n\n.scout-batch-skeleton-check,\n.scout-batch-skeleton-title,\n.scout-batch-skeleton-meta,\n.scout-batch-skeleton-tail {\n  display: block;\n  border-radius: 4px;\n  background: #e7ebe8;\n  animation: scout-skeleton-pulse 1.1s ease-in-out infinite alternate;\n}\n\n.scout-batch-skeleton-check {\n  width: 15px;\n  height: 15px;\n  border-radius: 4px;\n}\n\n.scout-batch-skeleton-copy {\n  display: grid;\n  gap: 5px;\n}\n\n.scout-batch-skeleton-title {\n  width: min(76%, 180px);\n  height: 9px;\n}\n\n.scout-batch-skeleton-meta {\n  width: min(48%, 120px);\n  height: 7px;\n}\n\n.scout-batch-skeleton-tail {\n  width: 40px;\n  height: 7px;\n}\n\n@keyframes scout-progress-indeterminate {\n  from {\n    transform: translateX(-105%);\n  }\n\n  to {\n    transform: translateX(270%);\n  }\n}\n\n@keyframes scout-skeleton-pulse {\n  from {\n    opacity: 0.5;\n  }\n\n  to {\n    opacity: 0.95;\n  }\n}\n\n.scout-batch-row {\n  display: grid;\n  width: 100%;\n  min-height: 48px;\n  grid-template-columns: 18px minmax(0, 1fr) auto;\n  gap: 9px;\n  align-items: center;\n  padding: 8px 7px;\n  border-top: 1px solid var(--scout-line);\n  border-radius: 0;\n  color: var(--scout-ink);\n  cursor: pointer;\n  transition:\n    background 120ms ease,\n    box-shadow 120ms ease;\n}\n\n.scout-batch-row:first-child {\n  border-top: 0;\n}\n\n.scout-batch-row:hover {\n  border-radius: 6px;\n  background: #f3f6f4;\n  box-shadow: inset 0 0 0 1px var(--scout-line);\n}\n\n.scout-batch-row.is-selected {\n  border-radius: 6px;\n  background: var(--scout-accent-soft);\n  box-shadow: inset 0 0 0 1px #e1a7ba;\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--scout-accent) 35%, white);\n}\n\n.scout-batch-row.is-unmatched {\n  cursor: default;\n  opacity: 0.62;\n}\n\n.scout-batch-checkbox {\n  width: 16px;\n  height: 16px;\n  margin: 0;\n  accent-color: var(--scout-accent);\n  cursor: pointer;\n}\n\n.scout-batch-checkbox:disabled {\n  cursor: not-allowed;\n}\n\n.scout-batch-message {\n  margin: 0;\n  padding: 15px 6px 10px;\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.5;\n  text-align: center;\n}\n\n.scout-batch-status {\n  position: relative;\n  margin: 9px 0 0;\n  padding: 8px 9px 8px 26px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #f6f8f6;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n\n.scout-batch-status::before {\n  position: absolute;\n  top: 9px;\n  left: 9px;\n  width: 9px;\n  height: 9px;\n  border: 2px solid currentColor;\n  border-radius: 999px;\n  content: "";\n}\n\n.scout-batch-status[data-tone="success"] {\n  border-color: #9ed4bf;\n  background: #eff9f4;\n  color: #126b4c;\n}\n\n.scout-batch-status[data-tone="progress"] {\n  border-color: #a9bee9;\n  background: #f0f5ff;\n  color: #2452a8;\n}\n\n.scout-batch-status[data-tone="progress"]::before {\n  border-color: #2452a8;\n  border-right-color: transparent;\n  animation: scout-spin 900ms linear infinite;\n}\n\n.scout-batch-status[data-tone="warning"] {\n  border-color: #e4c477;\n  background: #fff9eb;\n  color: #7d5516;\n}\n\n.scout-batch-status[data-tone="error"] {\n  border-color: #e4a1a8;\n  background: #fff3f4;\n  color: #a32f3d;\n}\n\n.scout-batch-status[hidden] {\n  display: none;\n}\n\n.scout-batch-note {\n  margin: 6px 0 0;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-batch-note[data-tone="warn"] {\n  color: #92631d;\n}\n\n.scout-batch-toolbar {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 9px;\n}\n\n.scout-batch-toolbar .scout-button {\n  min-height: 30px;\n  padding: 5px 9px;\n  font-size: 11px;\n}\n\n.scout-batch-load-more {\n  width: 100%;\n  min-height: 34px;\n  margin-top: 6px;\n  border: 1px dashed var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font: inherit;\n  font-size: 10px;\n}\n\n.scout-batch-load-more:hover {\n  border-color: #9eb7ee;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n}\n\n.scout-suggestions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.scout-suggestion {\n  display: inline-flex;\n  min-height: 28px;\n  max-width: 100%;\n  align-items: center;\n  gap: 6px;\n  padding: 3px 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-ink);\n  cursor: pointer;\n  transition:\n    transform 100ms ease,\n    border-color 120ms ease,\n    background 120ms ease;\n}\n\n.scout-suggestion:hover {\n  border-color: #bdc7c0;\n  background: var(--scout-bg);\n}\n\n.scout-suggestion:active {\n  transform: translateY(1px) scale(0.985);\n  background: var(--scout-accent-soft);\n}\n\n.scout-suggestion-title {\n  overflow: hidden;\n  max-width: 215px;\n  font-size: 11px;\n  font-weight: 650;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-suggestion-source {\n  flex: 0 0 auto;\n  color: var(--scout-muted);\n  font-size: 9px;\n}\n\n.scout-record-head {\n  display: flex;\n  min-width: 0;\n  align-items: baseline;\n  justify-content: space-between;\n  gap: 10px;\n}\n\n.scout-record-head .scout-section-title {\n  flex: 0 0 auto;\n  margin-bottom: 0;\n}\n\n.scout-record-context {\n  display: flex;\n  min-width: 0;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n}\n\n.scout-record-item {\n  min-width: 0;\n  overflow: hidden;\n  color: var(--scout-muted);\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-reselect {\n  display: inline-flex;\n  min-height: 24px;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font-size: 10px;\n  font-weight: 650;\n  transition:\n    transform 100ms ease,\n    border-color 120ms ease,\n    background 120ms ease,\n    color 120ms ease;\n}\n\n.scout-reselect:hover {\n  border-color: #b9caf6;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n}\n\n.scout-reselect:active {\n  transform: scale(0.96);\n}\n\n.scout-reselect .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-record:focus {\n  outline: none;\n}\n\n.scout-record-rating-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-top: 0;\n}\n\n.scout-record-value {\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-rating-options {\n  display: grid;\n  grid-template-columns: repeat(10, minmax(0, 1fr));\n  gap: 3px;\n  margin-top: 6px;\n}\n\n.scout-rating-option {\n  display: grid;\n  min-width: 0;\n  height: 29px;\n  padding: 0;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n  place-items: center;\n  transition:\n    transform 100ms ease,\n    border-color 120ms ease,\n    background 120ms ease,\n    color 120ms ease;\n}\n\n.scout-review {\n  flex: 1;\n  min-height: 112px;\n  margin-top: 10px;\n  padding: 10px 11px;\n  line-height: 1.65;\n  resize: vertical;\n}\n\n.scout-review-display {\n  position: relative;\n  display: block;\n  flex: 1;\n  min-height: 112px;\n  margin: 10px 0 0;\n  padding: 17px 16px 14px 28px;\n  border: 1px solid #d9e2dc;\n  border-left: 3px solid var(--scout-accent);\n  border-radius: 7px;\n  outline: 0;\n  background: linear-gradient(135deg, #f8faf8, #f2f5f2);\n  color: #26312c;\n  cursor: text;\n}\n\n.scout-review-display:hover,\n.scout-review-display:focus-visible {\n  border-color: #b9c9bf;\n  box-shadow: inset 0 0 0 1px rgb(37 99 235 / 8%);\n}\n\n.scout-review-display-mark {\n  position: absolute;\n  top: 1px;\n  left: 9px;\n  color: color-mix(in srgb, var(--scout-accent) 54%, white);\n  font-family: Georgia, "Songti SC", serif;\n  font-size: 32px;\n  line-height: 1;\n}\n\n.scout-review-display-text {\n  display: block;\n  overflow-wrap: anywhere;\n  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;\n  font-size: 15px;\n  font-weight: 500;\n  line-height: 1.72;\n  white-space: pre-wrap;\n}\n\n.scout-rating-option:hover:not(:disabled) {\n  border-color: #9eb7ee;\n  background: var(--scout-accent-soft);\n  color: #1d4ed8;\n}\n\n.scout-rating-option:active:not(:disabled) {\n  transform: scale(0.94);\n}\n\n.scout-rating-option.is-selected {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n  color: #fff;\n}\n\n.scout-rating-option:disabled {\n  cursor: not-allowed;\n  opacity: 0.48;\n}\n\n.scout-record-footer {\n  display: grid;\n  min-width: 0;\n  gap: 7px;\n  margin-top: 9px;\n}\n\n.scout-record-footer .scout-footer-status {\n  min-width: 0;\n  overflow: hidden;\n  padding: 4px 6px;\n  border-radius: 5px;\n  color: var(--scout-muted);\n  font-size: 9px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="progress"] {\n  background: #edf3ff;\n  color: #2452a8;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="success"] {\n  background: #eaf7f1;\n  color: #126b4c;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="warning"] {\n  background: #fff7e7;\n  color: #805713;\n}\n\n.scout-record-footer .scout-footer-status[data-tone="error"] {\n  background: #fff0f2;\n  color: #a32f3d;\n}\n\n.scout-record-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n}\n\n.scout-record-actions {\n  flex-wrap: wrap;\n}\n\n.scout-record-actions .scout-button {\n  min-height: 30px;\n  padding: 4px 8px;\n  font-size: 10px;\n}\n\n.scout-record-actions .scout-button-complete {\n  border-color: #b7e4d1;\n  background: #eaf7f1;\n  color: #126b4b;\n}\n\n.scout-record-actions .scout-button-complete:hover:not(:disabled) {\n  border-color: #8fd4b7;\n  background: #dcf2e8;\n  color: #0e583d;\n}\n\n@media (max-width: 520px) {\n  .scout-record-footer {\n    align-items: stretch;\n    flex-direction: column;\n  }\n\n  .scout-record-actions {\n    display: grid;\n    grid-template-columns: 1fr 1fr;\n  }\n\n  .scout-record-actions .scout-button {\n    justify-content: center;\n  }\n}\n\n.scout-record-remote-link {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  margin-top: 9px;\n  color: #1d4ed8;\n  font-size: 10px;\n  font-weight: 650;\n  text-decoration: none;\n}\n\n.scout-record-remote-link:hover {\n  text-decoration: underline;\n}\n\n.scout-record-remote-link .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-record-remote-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px 10px;\n  margin-top: 9px;\n}\n\n.scout-record-remote-bar .scout-record-remote-link {\n  margin-top: 0;\n}\n\n.scout-record-delete-link {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  margin-left: auto;\n  padding: 2px 6px;\n  border: 1px solid transparent;\n  border-radius: 5px;\n  background: transparent;\n  color: #a32f3d;\n  font-size: 10px;\n  font-weight: 650;\n  cursor: pointer;\n  transition:\n    background 120ms ease,\n    border-color 120ms ease,\n    color 120ms ease;\n}\n\n.scout-record-delete-link:hover:not(:disabled) {\n  border-color: #f0c2c7;\n  background: #fff0f2;\n  color: #87212d;\n}\n\n.scout-record-delete-link:disabled {\n  cursor: not-allowed;\n  opacity: 0.48;\n}\n\n.scout-record-delete-link .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-delete-confirm {\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid #e8b4ba;\n  border-radius: 7px;\n  background: #fff5f6;\n  color: #6e1f29;\n  box-shadow: 0 0 0 3px rgb(193 60 60 / 9%);\n}\n\n.scout-delete-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.scout-delete-heading .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n  color: var(--scout-bad);\n}\n\n.scout-delete-summary {\n  margin: 6px 0 8px;\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-delete-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  gap: 8px;\n  align-items: center;\n  padding-top: 6px;\n  border-top: 1px solid #f0cfd3;\n}\n\n.scout-delete-copy {\n  display: grid;\n  min-width: 0;\n  gap: 2px;\n}\n\n.scout-delete-copy strong,\n.scout-delete-copy span,\n.scout-delete-row code {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-delete-copy strong {\n  font-size: 10px;\n}\n\n.scout-delete-copy span,\n.scout-delete-row code {\n  color: #8f3a45;\n  font-size: 9px;\n}\n\n.scout-delete-row code {\n  max-width: 128px;\n}\n\n.scout-delete-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 9px;\n}\n\n.scout-duplicate-warning {\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid #e6c77a;\n  border-radius: 7px;\n  background: #fffaf0;\n  color: #5f4917;\n}\n\n.scout-duplicate-warning[data-kind="existing"] {\n  border-color: #e49b5a;\n  background: #fff5e9;\n  box-shadow: 0 0 0 3px rgb(228 155 90 / 12%);\n}\n\n.scout-duplicate-heading {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n}\n\n.scout-duplicate-heading .lucide {\n  width: 14px;\n  height: 14px;\n  flex: 0 0 auto;\n}\n\n.scout-duplicate-summary {\n  margin: 6px 0 8px;\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-duplicate-list {\n  display: grid;\n  gap: 6px;\n}\n\n.scout-duplicate-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  gap: 8px;\n  align-items: center;\n  padding-top: 6px;\n  border-top: 1px solid #ead9ad;\n}\n\n.scout-duplicate-copy {\n  display: grid;\n  min-width: 0;\n  gap: 2px;\n}\n\n.scout-duplicate-copy strong,\n.scout-duplicate-copy span,\n.scout-duplicate-row code {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-duplicate-copy strong {\n  font-size: 10px;\n}\n\n.scout-duplicate-copy span,\n.scout-duplicate-row code {\n  color: #80672e;\n  font-size: 9px;\n}\n\n.scout-duplicate-row code {\n  max-width: 110px;\n}\n\n.scout-duplicate-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 9px;\n}\n\n.scout-empty {\n  padding: 18px 6px 10px;\n  color: var(--scout-muted);\n  font-size: 12px;\n  text-align: center;\n}\n\n.scout-diagnostics {\n  margin-top: 12px;\n  color: var(--scout-muted);\n  font-size: 11px;\n}\n\n.scout-diagnostics summary {\n  cursor: pointer;\n}\n\n.scout-diagnostics ul {\n  margin: 7px 0 0;\n  padding-left: 18px;\n}\n\n.scout-field {\n  display: grid;\n  gap: 5px;\n  margin-top: 10px;\n}\n\n.scout-field:first-child {\n  margin-top: 0;\n}\n\n.scout-field > span,\n.scout-range-label {\n  color: #3d4641;\n  font-size: 11px;\n  font-weight: 650;\n}\n\n.scout-field-grid {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n}\n\n.scout-switch {\n  display: flex;\n  min-height: 32px;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  padding: 3px 0;\n  font-size: 12px;\n  font-weight: 650;\n}\n\n.scout-switch input {\n  position: relative;\n  width: 34px;\n  height: 19px;\n  flex: 0 0 auto;\n  appearance: none;\n  border: 1px solid #c6ccc8;\n  border-radius: 999px;\n  background: #dfe3df;\n  cursor: pointer;\n  transition: background 120ms ease;\n}\n\n.scout-switch input::after {\n  position: absolute;\n  top: 2px;\n  left: 2px;\n  width: 13px;\n  height: 13px;\n  border-radius: 999px;\n  background: #fff;\n  box-shadow: 0 1px 2px rgb(0 0 0 / 18%);\n  content: "";\n  transition: transform 120ms ease;\n}\n\n.scout-switch input:checked {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n}\n\n.scout-switch input:checked::after {\n  transform: translateX(15px);\n}\n\n.scout-range-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  margin-top: 12px;\n}\n\n.scout-range-head output {\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-range {\n  width: 100%;\n  margin: 5px 0 0;\n  accent-color: var(--scout-accent);\n}\n\n.scout-note {\n  margin: 7px 0 0;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.45;\n}\n\n.scout-note[data-tone="good"] {\n  color: #116b49;\n}\n\n.scout-note[data-tone="bad"] {\n  color: #a13c1d;\n}\n\n.scout-onboarding {\n  margin: 10px 0 12px;\n  padding: 10px 11px;\n  border: 1px solid #cdd9f2;\n  border-radius: 7px;\n  background: #f4f7fd;\n}\n\n.scout-onboarding h4 {\n  margin: 0;\n  color: #26334c;\n  font-size: 11px;\n  font-weight: 750;\n}\n\n.scout-onboarding h4 + * {\n  margin-top: 7px;\n}\n\n.scout-onboarding h4:not(:first-child) {\n  margin-top: 11px;\n  padding-top: 10px;\n  border-top: 1px solid #dbe4f5;\n}\n\n.scout-repo-roles {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.scout-repo-role {\n  display: grid;\n  min-width: 0;\n  gap: 3px;\n  padding: 8px;\n  border: 1px solid #d7e1f3;\n  border-radius: 6px;\n  background: #fff;\n}\n\n.scout-repo-role-own {\n  border-color: #bccef0;\n  background: #edf3ff;\n}\n\n.scout-repo-role-label {\n  color: #62708a;\n  font-size: 9px;\n  font-weight: 750;\n}\n\n.scout-repo-role strong {\n  overflow: hidden;\n  color: #25334d;\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-repo-role small {\n  color: #657187;\n  font-size: 9px;\n  line-height: 1.4;\n}\n\n.scout-onboarding ol {\n  margin: 7px 0 9px;\n  padding-left: 18px;\n  color: #4e5c72;\n  font-size: 10px;\n  line-height: 1.55;\n}\n\n.scout-onboarding-actions {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.scout-setup-checklist {\n  display: grid;\n  gap: 4px;\n  margin-top: 9px;\n  padding-top: 9px;\n  border-top: 1px solid #dbe4f5;\n}\n\n.scout-setup-step {\n  display: grid;\n  min-height: 25px;\n  grid-template-columns: 14px minmax(0, 1fr) auto;\n  gap: 6px;\n  align-items: center;\n  color: #4e5c72;\n  font-size: 10px;\n}\n\n.scout-setup-step .lucide {\n  width: 13px;\n  height: 13px;\n  color: #9aa5b8;\n}\n\n.scout-setup-state {\n  overflow: hidden;\n  max-width: 150px;\n  color: #7d879a;\n  font-size: 9px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-setup-step[data-state="ready"] .lucide,\n.scout-setup-step[data-state="ready"] .scout-setup-state {\n  color: #16845b;\n}\n\n.scout-setup-step[data-state="bad"] .lucide,\n.scout-setup-step[data-state="bad"] .scout-setup-state {\n  color: #b33245;\n}\n\n.scout-setup-step[data-state="bad"] {\n  color: #913044;\n}\n\n.scout-setup-summary {\n  margin: 2px 0 0;\n  color: #52627d;\n  font-size: 9px;\n  font-weight: 700;\n}\n\n.scout-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;\n  border-top: 1px solid var(--scout-line);\n  background: var(--scout-bg);\n}\n\n.scout-footer-status {\n  overflow: hidden;\n  color: var(--scout-muted);\n  font-size: 10px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-footer-actions {\n  display: flex;\n  flex: 0 0 auto;\n  gap: 6px;\n}\n\n.scout-toast {\n  position: absolute;\n  right: 10px;\n  bottom: 10px;\n  left: 10px;\n  display: grid;\n  max-height: min(190px, calc(100% - 20px));\n  grid-template-columns: 22px minmax(0, 1fr) 22px;\n  gap: 9px;\n  align-items: start;\n  overflow: auto;\n  padding: 10px;\n  border: 1px solid rgb(255 255 255 / 18%);\n  border-radius: 8px;\n  background: #17201b;\n  color: #fff;\n  font-size: 11px;\n  box-shadow: 0 10px 28px rgb(0 0 0 / 26%);\n  animation: scout-toast-in 160ms ease-out;\n  z-index: 8;\n}\n\n.scout-toast::after {\n  position: absolute;\n  right: 0;\n  bottom: 0;\n  left: 0;\n  height: 2px;\n  background: currentColor;\n  content: "";\n  opacity: 0.42;\n  transform-origin: left;\n}\n\n.scout-toast[data-auto-dismiss="true"]::after {\n  animation: scout-toast-progress var(--scout-toast-duration) linear forwards;\n}\n\n.scout-toast[data-tone="success"] {\n  border-color: #2d9d76;\n  background: #0f3d2e;\n}\n\n.scout-toast[data-tone="warning"] {\n  border-color: #d8a441;\n  background: #49330f;\n}\n\n.scout-toast[data-tone="error"] {\n  border-color: #e16d78;\n  background: #4b1720;\n}\n\n.scout-toast[data-tone="progress"] {\n  border-color: #7295e5;\n  background: #142b55;\n}\n\n.scout-toast-icon {\n  display: grid;\n  width: 22px;\n  height: 22px;\n  border-radius: 999px;\n  background: rgb(255 255 255 / 10%);\n  place-items: center;\n}\n\n.scout-toast-icon .lucide {\n  width: 15px;\n  height: 15px;\n  stroke-width: 2.25;\n}\n\n.scout-toast-copy {\n  min-width: 0;\n}\n\n.scout-toast-title,\n.scout-toast-message {\n  display: block;\n  overflow-wrap: anywhere;\n}\n\n.scout-toast-title {\n  margin: 0 0 2px;\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n.scout-toast-message {\n  margin: 0;\n  color: rgb(255 255 255 / 78%);\n  line-height: 1.55;\n  white-space: pre-wrap;\n}\n\n.scout-toast-close {\n  display: grid;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: rgb(255 255 255 / 70%);\n  cursor: pointer;\n  place-items: center;\n}\n\n.scout-toast-close:hover {\n  background: rgb(255 255 255 / 12%);\n  color: #fff;\n}\n\n.scout-toast-close .lucide {\n  width: 13px;\n  height: 13px;\n}\n\n@keyframes scout-toast-in {\n  from {\n    opacity: 0;\n    transform: translateY(5px);\n  }\n\n  to {\n    opacity: 1;\n    transform: translateY(0);\n  }\n}\n\n@keyframes scout-toast-progress {\n  from {\n    transform: scaleX(1);\n  }\n\n  to {\n    transform: scaleX(0);\n  }\n}\n\n@media (max-width: 520px) {\n  .scout-root {\n    right: 12px;\n    bottom: 12px;\n  }\n\n  .scout-launcher {\n    right: 12px;\n    bottom: 12px;\n  }\n\n  .scout-launcher[data-site-mode="passive"] {\n    right: 0;\n    bottom: 0;\n  }\n\n  .scout-panel {\n    right: 12px;\n    bottom: 64px;\n    left: 12px;\n    width: auto;\n    height: min(720px, calc(100vh - 84px));\n    min-width: 0;\n    max-height: calc(100vh - 84px);\n  }\n\n  .scout-resize-handle {\n    display: none;\n  }\n\n  .scout-settings-window {\n    width: calc(100vw - 24px);\n    max-height: calc(100vh - 24px);\n  }\n\n  .scout-repo-roles {\n    grid-template-columns: 1fr;\n  }\n\n  .scout-setup-state {\n    max-width: 120px;\n  }\n}\n\n@container scout-panel (max-width: 380px) {\n  .scout-record-footer {\n    align-items: stretch;\n    flex-direction: column;\n  }\n\n  .scout-record-actions {\n    display: grid;\n    grid-template-columns: 1fr 1fr;\n  }\n\n  .scout-record-actions .scout-button {\n    justify-content: center;\n  }\n}\n\n@media (prefers-color-scheme: dark) {\n  :host {\n    --scout-bg: #eef0ed;\n    --scout-panel: #ffffff;\n    --scout-ink: #161917;\n    --scout-muted: #66706a;\n    --scout-line: #dfe3df;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  * {\n    scroll-behavior: auto !important;\n    transition: none !important;\n    animation-duration: 0.01ms !important;\n    animation-iteration-count: 1 !important;\n  }\n}\n\n.scout-mode-bar {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-top: 8px;\n  margin-bottom: 8px;\n}\n\n.scout-mode-switch {\n  display: inline-grid;\n  grid-template-columns: repeat(2, minmax(0, auto));\n  padding: 2px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #f1f5f9;\n  gap: 2px;\n}\n\n.scout-mode-option {\n  min-height: 25px;\n  padding: 2px 10px;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--scout-muted);\n  cursor: pointer;\n  font-size: 11px;\n  font-weight: 600;\n  transition:\n    background 120ms ease,\n    color 120ms ease,\n    box-shadow 120ms ease;\n}\n\n.scout-mode-option.is-selected {\n  background: #fff;\n  color: var(--scout-ink);\n  box-shadow: 0 1px 2px rgb(15 23 42 / 8%);\n}\n\n.scout-mode-option[data-mode="watching"].is-selected {\n  color: #0f766e;\n}\n\n.scout-mode-option:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.scout-mode-hint {\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.3;\n  text-align: right;\n}\n\n.scout-mode-hint[data-tone="watching"] {\n  color: #0f766e;\n  font-weight: 600;\n}\n\n.scout-mode-hint[data-tone="locked"] {\n  color: #b45309;\n}\n\n.scout-episode-row {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  margin-bottom: 8px;\n  padding: 7px 10px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: #f8fafc;\n}\n\n.scout-episode-row.is-known-watching {\n  border-color: #99f6e4;\n  background: #f0fdfa;\n}\n\n.scout-episode-row.is-plan-to-watch {\n  border-color: #f3d17a;\n  background: #fffcf4;\n}\n\n.scout-episode-row[hidden] {\n  display: none;\n}\n\n.scout-episode-head {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px 8px;\n}\n\n.scout-episode-meta {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 0;\n}\n\n.scout-episode-primary {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  min-width: 0;\n}\n\n.scout-episode-primary .lucide {\n  width: 13px;\n  height: 13px;\n  flex: 0 0 auto;\n  color: var(--scout-muted);\n}\n\n.scout-episode-row.is-known-watching .scout-episode-primary .lucide {\n  color: #0f766e;\n}\n\n.scout-episode-row.is-plan-to-watch .scout-episode-primary .lucide {\n  color: #b45309;\n}\n\n.scout-episode-label {\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.scout-episode-row.is-known-watching .scout-episode-label {\n  color: #115e59;\n}\n\n.scout-episode-row.is-plan-to-watch .scout-episode-label {\n  color: #8a5a00;\n}\n\n.scout-episode-row.is-known-watching .scout-episode-label::after {\n  margin-left: 5px;\n  opacity: 0.55;\n  content: "·";\n}\n\n.scout-episode-value {\n  overflow: hidden;\n  color: var(--scout-ink);\n  font-variant-numeric: tabular-nums;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-episode-row.is-known-watching .scout-episode-value {\n  color: #115e59;\n}\n\n.scout-episode-row.is-plan-to-watch .scout-episode-value.is-plan-to-watch {\n  display: inline-flex;\n  align-items: center;\n  padding: 1px 7px;\n  border: 1px solid #f0c969;\n  border-radius: 999px;\n  background: #fef3c7;\n  color: #8a5a00;\n  font-size: 11px;\n  font-weight: 700;\n}\n\n.scout-episode-sub {\n  padding-left: 18px;\n  overflow: hidden;\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.3;\n  font-variant-numeric: tabular-nums;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-episode-row.is-known-watching .scout-episode-sub {\n  color: #0f766e;\n  opacity: 0.84;\n}\n\n.scout-episode-row.is-plan-to-watch .scout-episode-sub {\n  color: #9a6700;\n  opacity: 0.88;\n}\n\n.scout-episode-sub[hidden] {\n  display: none;\n}\n\n.scout-episode-controls {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  flex: 0 0 auto;\n  margin-left: auto;\n}\n\n.scout-episode-controls[hidden] {\n  display: none;\n}\n\n.scout-episode-latest-icon {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n}\n\n.scout-episode-quick-next,\n.scout-episode-toggle {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 3px;\n  height: 26px;\n  padding: 0 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 11px;\n  font-weight: 600;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;\n}\n\n.scout-episode-row.is-known-watching .scout-episode-quick-next:not(:disabled),\n.scout-episode-row.is-plan-to-watch .scout-episode-quick-next:not(:disabled) {\n  border-color: #0f766e;\n  background: #fff;\n  color: #0f766e;\n}\n\n.scout-episode-quick-next:hover:not(:disabled),\n.scout-episode-toggle:hover:not(:disabled),\n.scout-episode-row.is-picker-open .scout-episode-toggle {\n  border-color: #0f766e;\n  color: #0f766e;\n  background: #ccfbf1;\n}\n\n.scout-episode-quick-next:disabled,\n.scout-episode-toggle:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.scout-episode-quick-next.is-caught-up:disabled {\n  border-color: #99f6e4;\n  background: #e6fffa;\n  color: #0f766e;\n  opacity: 0.86;\n}\n\n.scout-episode-quick-next .lucide,\n.scout-episode-toggle .lucide {\n  width: 12px;\n  height: 12px;\n  transition: transform 150ms ease;\n}\n\n.scout-episode-row.is-picker-open .scout-episode-toggle .lucide {\n  transform: rotate(180deg);\n}\n\n.scout-episode-picker {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding-top: 8px;\n  border-top: 1px dashed var(--scout-line);\n}\n\n.scout-episode-picker[hidden] {\n  display: none;\n}\n\n.scout-episode-picker-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.scout-episode-quick-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.scout-episode-chip {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 2px;\n  height: 24px;\n  padding: 0 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-weight: 500;\n  cursor: pointer;\n}\n\n.scout-episode-chip .lucide {\n  width: 11px;\n  height: 11px;\n}\n\n.scout-episode-chip:hover:not(:disabled) {\n  border-color: #0f766e;\n  color: #0f766e;\n}\n\n.scout-episode-chip.is-plan-to-watch-chip:hover:not(:disabled) {\n  border-color: #c2850c;\n  color: #8a5a00;\n  background: #fef9ec;\n}\n\n.scout-episode-chip.is-selected {\n  border-color: #0f766e;\n  background: #0f766e;\n  color: #fff;\n  font-weight: 600;\n}\n\n.scout-episode-chip.is-plan-to-watch-chip.is-selected {\n  border-color: #b7791f;\n  background: #d69e2e;\n  color: #fff;\n}\n\n.scout-episode-chip:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.scout-episode-jump {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  color: var(--scout-muted);\n  font-size: 11px;\n}\n\n.scout-episode-input {\n  width: 52px;\n  height: 24px;\n  padding: 0 5px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n  appearance: textfield;\n  -moz-appearance: textfield;\n}\n\n.scout-episode-input::-webkit-outer-spin-button,\n.scout-episode-input::-webkit-inner-spin-button {\n  -webkit-appearance: none;\n  margin: 0;\n}\n\n.scout-episode-input:focus {\n  outline: none;\n  border-color: #0f766e;\n  box-shadow: 0 0 0 2px rgb(15 118 110 / 15%);\n}\n\n.scout-episode-input[aria-invalid="true"] {\n  border-color: var(--scout-bad);\n}\n\n.scout-episode-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 5px;\n}\n\n.scout-episode-tile {\n  height: 28px;\n  padding: 0 2px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;\n}\n\n.scout-episode-tile:hover:not(:disabled) {\n  border-color: #0f766e;\n  color: #0f766e;\n}\n\n.scout-episode-tile.is-watched {\n  border-color: #99f6e4;\n  background: #f0fdfa;\n  color: #0f766e;\n}\n\n.scout-episode-tile.is-unaired {\n  border-style: dashed;\n  color: var(--scout-muted);\n  opacity: 0.72;\n}\n\n.scout-episode-tile.is-selected {\n  border-color: #0f766e;\n  border-style: solid;\n  background: #0f766e;\n  color: #fff;\n  font-weight: 700;\n  opacity: 1;\n}\n\n.scout-episode-tile:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.scout-episode-pager {\n  display: grid;\n  grid-template-columns: auto minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 6px;\n}\n\n.scout-episode-pager[hidden] {\n  display: none;\n}\n\n.scout-episode-page-btn {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  height: 25px;\n  padding: 0 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.scout-episode-page-btn .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-episode-page-btn:hover:not(:disabled) {\n  border-color: #0f766e;\n  color: #0f766e;\n}\n\n.scout-episode-page-btn:disabled {\n  opacity: 0.4;\n  cursor: not-allowed;\n}\n\n.scout-episode-page-select {\n  height: 25px;\n  padding: 0 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 4px;\n  background: #fff;\n  color: var(--scout-ink);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n.scout-episode-source {\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.4;\n}\n\n.scout-manga-note {\n  margin-top: 10px;\n  padding: 6px 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 8px;\n  background: var(--scout-panel);\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n.scout-manga-note[hidden] {\n  display: none;\n}\n\n.scout-result-head.has-cover .scout-manga-note {\n  grid-column: 1 / -1;\n  margin-top: 0;\n}\n\n.scout-manga-main {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 6px;\n}\n\n.scout-manga-trigger {\n  display: inline-flex;\n  flex: 1 1 auto;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 4px 7px;\n  min-width: 0;\n  padding: 2px 5px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--scout-ink);\n  text-align: left;\n  cursor: pointer;\n  transition: background-color 140ms ease, color 140ms ease;\n}\n\n.scout-manga-trigger:hover,\n.scout-manga-trigger:focus-visible {\n  background: var(--scout-bg);\n}\n\n.scout-manga-trigger.is-copied {\n  background: rgb(22 132 91 / 10%);\n}\n\n.scout-manga-label {\n  display: inline-flex;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 4px;\n  color: var(--scout-good);\n  font-size: 11px;\n  font-weight: 600;\n}\n\n.scout-manga-label svg {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-manga-summary {\n  color: var(--scout-ink);\n  font-size: 11.5px;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  overflow-wrap: anywhere;\n}\n\n.scout-manga-copy-hint {\n  display: inline-flex;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 3px;\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-weight: 500;\n  opacity: 0.72;\n  transition: opacity 140ms ease, color 140ms ease;\n}\n\n.scout-manga-copy-hint svg {\n  width: 10.5px;\n  height: 10.5px;\n}\n\n.scout-manga-trigger:hover .scout-manga-copy-hint,\n.scout-manga-trigger:focus-visible .scout-manga-copy-hint {\n  opacity: 1;\n  color: var(--scout-ink);\n}\n\n.scout-manga-trigger.is-copied .scout-manga-copy-hint {\n  opacity: 1;\n  color: var(--scout-good);\n}\n\n.scout-manga-links {\n  display: inline-flex;\n  flex: 0 0 auto;\n  flex-wrap: wrap;\n  gap: 4px;\n  margin-left: auto;\n}\n\n.scout-manga-links[hidden] {\n  display: none;\n}\n\n.scout-manga-link {\n  padding: 2px 6px;\n  border: 1px solid var(--scout-line);\n  border-radius: 999px;\n  background: transparent;\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-weight: 500;\n  text-decoration: none;\n  transition: border-color 140ms ease, color 140ms ease;\n}\n\n.scout-manga-link:hover {\n  border-color: var(--scout-ink);\n  color: var(--scout-ink);\n}\n\n.scout-manga-range {\n  margin-top: 3px;\n  padding: 0 5px;\n  color: var(--scout-muted);\n  font-size: 10.5px;\n  overflow-wrap: anywhere;\n}\n\n.scout-manga-range[hidden] {\n  display: none;\n}\n\n.scout-textarea {\n  width: 100%;\n  min-height: 58px;\n  padding: 7px 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 12px;\n  line-height: 1.5;\n  resize: vertical;\n}\n\n.scout-manga-details {\n  margin-top: 8px;\n  padding: 8px 10px;\n  border: 1px solid var(--scout-line);\n  border-radius: 7px;\n  background: var(--scout-bg);\n}\n\n.scout-manga-details > summary {\n  color: var(--scout-ink);\n  font-size: 12px;\n  font-weight: 600;\n  cursor: pointer;\n}\n\n.scout-manga-details[open] > summary {\n  margin-bottom: 8px;\n}\n\n.scout-confidence[data-tone="watching"] {\n  border-color: #99f6e4;\n  background: #f0fdfa;\n  color: #0f766e;\n}\n\n.scout-watching-overview {\n  padding-top: 12px;\n  padding-bottom: 6px;\n  border-top: 0;\n}\n\n.scout-watching-overview[hidden] {\n  display: none;\n}\n\n.scout-watching-overview-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-bottom: 10px;\n}\n\n.scout-watching-head-left,\n.scout-watching-head-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n\n.scout-watching-heading {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n}\n\n.scout-watching-heading[hidden] {\n  display: none;\n}\n\n.scout-watching-heading-label {\n  color: var(--scout-muted);\n  font-size: 11.5px;\n  font-weight: 600;\n  letter-spacing: 0.01em;\n}\n\n.scout-watching-count {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 19px;\n  height: 18px;\n  padding: 0 6px;\n  border-radius: 999px;\n  background: var(--scout-bg);\n  border: 1px solid var(--scout-line);\n  color: var(--scout-ink);\n  font-size: 10.5px;\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-watching-filters {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 2px;\n  border: 1px solid var(--scout-line);\n  border-radius: 8px;\n  background: var(--scout-bg);\n}\n\n.scout-watching-filters[hidden] {\n  display: none;\n}\n\n.scout-watching-filter-btn {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 22px;\n  padding: 0 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-weight: 500;\n  line-height: 1;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;\n}\n\n.scout-watching-filter-btn:hover:not(.is-active) {\n  color: var(--scout-ink);\n}\n\n.scout-watching-filter-btn.is-active {\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-weight: 600;\n  box-shadow: 0 1px 2px rgb(18 25 21 / 8%);\n}\n\n.scout-watching-filter-count {\n  color: var(--scout-muted);\n  font-size: 10px;\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-watching-filter-btn.is-active .scout-watching-filter-count {\n  color: var(--scout-good);\n}\n\n.scout-watching-range {\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n.scout-watching-range[hidden] {\n  display: none;\n}\n\n.scout-watching-refresh {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 26px;\n  height: 26px;\n  padding: 0;\n  border: 1px solid var(--scout-line);\n  border-radius: 7px;\n  background: var(--scout-panel);\n  color: var(--scout-muted);\n  cursor: pointer;\n  flex: 0 0 auto;\n  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;\n}\n\n.scout-watching-refresh:hover:not(:disabled) {\n  border-color: #c4ccc6;\n  background: var(--scout-bg);\n  color: var(--scout-ink);\n}\n\n.scout-watching-refresh:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n.scout-watching-refresh .lucide {\n  width: 12.5px;\n  height: 12.5px;\n}\n\n.scout-watching-skeleton-list {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.scout-watching-skeleton-list[hidden] {\n  display: none;\n}\n\n.scout-watching-skeleton-card {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  padding: 7px 9px 7px 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 10px;\n  background: var(--scout-panel);\n}\n\n.scout-watching-skeleton-thumb,\n.scout-watching-skeleton-line,\n.scout-watching-skeleton-action {\n  display: block;\n  background: linear-gradient(90deg, #eff1ee 25%, #e5e8e4 50%, #eff1ee 75%);\n  background-size: 200% 100%;\n  animation: scout-watching-shimmer 1.3s ease-in-out infinite;\n}\n\n.scout-watching-skeleton-thumb {\n  width: 38px;\n  height: 52px;\n  border-radius: 6px;\n  flex: 0 0 auto;\n}\n\n.scout-watching-skeleton-lines {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.scout-watching-skeleton-line {\n  height: 11px;\n  border-radius: 4px;\n}\n\n.scout-watching-skeleton-line.is-title {\n  width: 72%;\n}\n\n.scout-watching-skeleton-line.is-meta {\n  width: 44%;\n  height: 9px;\n}\n\n.scout-watching-skeleton-action {\n  width: 24px;\n  height: 24px;\n  border-radius: 6px;\n  flex: 0 0 auto;\n}\n\n@keyframes scout-watching-shimmer {\n  0% { background-position: 200% 0; }\n  100% { background-position: -200% 0; }\n}\n\n.scout-watching-list {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.scout-watching-list[hidden] {\n  display: none;\n}\n\n.scout-watching-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 7px 8px 7px 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 10px;\n  background: var(--scout-panel);\n  box-shadow: 0 1px 2px rgb(18 25 21 / 3%);\n  transition:\n    border-color 150ms ease,\n    background-color 150ms ease,\n    box-shadow 150ms ease,\n    transform 150ms ease;\n}\n\n.scout-watching-item:hover {\n  border-color: #c2cbc4;\n  background: #fcfcfb;\n  box-shadow: 0 4px 12px rgb(18 25 21 / 7%);\n}\n\n.scout-watching-item.is-plan-to-watch:hover {\n  border-color: #e4cfa0;\n  background: #fffdf8;\n}\n\n.scout-watching-item-main {\n  display: flex;\n  flex: 1 1 auto;\n  align-items: center;\n  gap: 11px;\n  min-width: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: left;\n  cursor: pointer;\n}\n\n.scout-watching-thumb {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 38px;\n  height: 52px;\n  flex: 0 0 auto;\n  overflow: hidden;\n  border-radius: 6px;\n  background: linear-gradient(145deg, #e7f4ef 0%, #d5ebe3 100%);\n  box-shadow: inset 0 0 0 1px rgb(18 25 21 / 8%), 0 1px 2px rgb(18 25 21 / 8%);\n}\n\n.scout-watching-thumb.is-plan-to-watch {\n  background: linear-gradient(145deg, #fbf3dc 0%, #f4e4b8 100%);\n}\n\n.scout-watching-thumb img {\n  display: block;\n  width: 100%;\n  height: 100%;\n  object-fit: cover;\n}\n\n.scout-watching-thumb-fallback {\n  color: #166a4d;\n  font-size: 14px;\n  font-weight: 700;\n}\n\n.scout-watching-thumb.is-plan-to-watch .scout-watching-thumb-fallback {\n  color: #9a6510;\n}\n\n.scout-watching-item-copy {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  gap: 5px;\n  min-width: 0;\n}\n\n.scout-watching-item-title {\n  overflow: hidden;\n  color: var(--scout-ink);\n  font-size: 13px;\n  font-weight: 600;\n  line-height: 1.3;\n  letter-spacing: -0.005em;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-watching-item-meta {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  min-width: 0;\n  overflow: hidden;\n}\n\n.scout-watching-pill {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 7px;\n  border-radius: 999px;\n  background: #eaf7f1;\n  color: #126b4b;\n  font-size: 10.5px;\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n  line-height: 1.25;\n  white-space: nowrap;\n  flex: 0 0 auto;\n}\n\n.scout-watching-pill-dot {\n  width: 5px;\n  height: 5px;\n  border-radius: 999px;\n  background: #16845b;\n  flex: 0 0 auto;\n}\n\n.scout-watching-pill.is-plan-to-watch {\n  background: #fdf4db;\n  color: #8f5c08;\n}\n\n.scout-watching-pill.is-plan-to-watch .scout-watching-pill-dot {\n  background: #d4961a;\n}\n\n.scout-watching-pill.is-empty {\n  background: var(--scout-bg);\n  color: var(--scout-muted);\n}\n\n.scout-watching-pill.is-empty .scout-watching-pill-dot {\n  background: #9aa39d;\n}\n\n.scout-watching-meta-text,\n.scout-watching-meta-sep,\n.scout-watching-rating {\n  color: var(--scout-muted);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1.2;\n  white-space: nowrap;\n}\n\n.scout-watching-meta-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.scout-watching-meta-sep {\n  flex: 0 0 auto;\n  opacity: 0.55;\n}\n\n.scout-watching-rating {\n  flex: 0 0 auto;\n  color: #b4690e;\n  font-weight: 600;\n}\n\n.scout-watching-item-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n}\n\n.scout-watching-complete-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  padding: 0;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  color: #15803d;\n  cursor: pointer;\n  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;\n}\n\n.scout-watching-complete-btn .lucide {\n  width: 14px;\n  height: 14px;\n}\n\n.scout-watching-complete-btn:hover:not(:disabled) {\n  border-color: #b7e4d1;\n  background: #eaf7f1;\n  color: #126b4b;\n}\n\n.scout-watching-complete-btn:disabled {\n  opacity: 0.55;\n  cursor: default;\n}\n\n.scout-watching-complete-btn.is-loading {\n  border-color: #b7e4d1;\n  background: #eaf7f1;\n  color: #126b4b;\n}\n\n.scout-watching-copy-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  padding: 0;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  color: var(--scout-muted);\n  cursor: pointer;\n  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;\n}\n\n.scout-watching-copy-btn .lucide {\n  width: 13.5px;\n  height: 13.5px;\n}\n\n.scout-watching-copy-btn:hover {\n  border-color: var(--scout-line);\n  background: var(--scout-bg);\n  color: var(--scout-ink);\n}\n\n.scout-watching-copy-btn.is-copied {\n  border-color: #b7e4d1;\n  background: #eaf7f1;\n  color: #126b4b;\n}\n\n.scout-watching-chevron {\n  width: 14px;\n  height: 14px;\n  color: #aeb6b0;\n  pointer-events: none;\n  transition: transform 140ms ease, color 140ms ease;\n}\n\n.scout-watching-item:hover .scout-watching-chevron {\n  color: var(--scout-muted);\n  transform: translateX(1.5px);\n}\n\n.scout-watching-pager {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  margin-top: 10px;\n  padding-top: 9px;\n  border-top: 1px solid var(--scout-line);\n}\n\n.scout-watching-pager[hidden] {\n  display: none;\n}\n\n.scout-watching-page-btn {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  height: 26px;\n  padding: 0 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 7px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 11px;\n  font-weight: 500;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;\n}\n\n.scout-watching-page-btn .lucide {\n  width: 12.5px;\n  height: 12.5px;\n}\n\n.scout-watching-page-btn:hover:not(:disabled) {\n  border-color: #c2cbc4;\n  background: var(--scout-bg);\n}\n\n.scout-watching-page-btn:disabled {\n  opacity: 0.38;\n  cursor: not-allowed;\n}\n\n.scout-watching-page-numbers {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 3px;\n  min-width: 0;\n}\n\n.scout-watching-page-num {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  min-width: 24px;\n  height: 24px;\n  padding: 0 5px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--scout-muted);\n  font-size: 11.5px;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  cursor: pointer;\n  transition: background-color 130ms ease, color 130ms ease;\n}\n\n.scout-watching-page-num:hover:not(.is-active) {\n  background: var(--scout-bg);\n  color: var(--scout-ink);\n}\n\n.scout-watching-page-num.is-active {\n  background: var(--scout-ink);\n  color: #fff;\n  font-weight: 600;\n}\n\n.scout-watching-page-ellipsis {\n  padding: 0 2px;\n  color: var(--scout-muted);\n  font-size: 11px;\n  user-select: none;\n}\n\n.scout-watching-overview-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  margin-top: 10px;\n  padding: 7px 9px;\n  border: 1px solid #ead8ad;\n  border-radius: 8px;\n  background: #fdf9ee;\n}\n\n.scout-watching-overview-footer[hidden] {\n  display: none;\n}\n\n.scout-watching-draft-copy {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n}\n\n.scout-watching-draft-badge {\n  flex: 0 0 auto;\n  padding: 1px 6px;\n  border-radius: 999px;\n  background: #f6e4b6;\n  color: #8a5607;\n  font-size: 10px;\n  font-weight: 700;\n  line-height: 1.4;\n}\n\n.scout-watching-draft-title {\n  overflow: hidden;\n  color: var(--scout-ink);\n  font-size: 11.5px;\n  font-weight: 500;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.scout-watching-draft-link {\n  display: inline-flex;\n  align-items: center;\n  gap: 1px;\n  flex: 0 0 auto;\n  padding: 2px 6px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: #8a5607;\n  font-size: 11px;\n  font-weight: 600;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 130ms ease;\n}\n\n.scout-watching-draft-link .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-watching-draft-link:hover {\n  background: #f6e4b6;\n}\n\n.scout-review-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  margin-top: 10px;\n}\n\n.scout-review-head + .scout-review,\n.scout-review-head + .scout-review + .scout-review-display {\n  margin-top: 5px;\n}\n\n.scout-lexicon-toggle {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 999px;\n  background: var(--scout-panel);\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.4;\n  cursor: pointer;\n  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;\n}\n\n.scout-lexicon-toggle .lucide {\n  width: 11.5px;\n  height: 11.5px;\n}\n\n.scout-lexicon-toggle-caret {\n  transition: transform 140ms ease;\n}\n\n.scout-lexicon-toggle:hover:not(:disabled) {\n  border-color: #c5d3f6;\n  background: var(--scout-accent-soft);\n  color: var(--scout-accent);\n}\n\n.scout-lexicon-toggle.is-open {\n  border-color: #b7caf7;\n  background: var(--scout-accent-soft);\n  color: var(--scout-accent);\n}\n\n.scout-lexicon-toggle.is-open .scout-lexicon-toggle-caret {\n  transform: rotate(180deg);\n}\n\n.scout-lexicon-toggle:disabled {\n  cursor: not-allowed;\n  opacity: 0.55;\n}\n\n.scout-lexicon {\n  margin-top: 7px;\n  padding: 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 7px;\n  background: var(--scout-bg);\n}\n\n.scout-lexicon[hidden] {\n  display: none;\n}\n\n.scout-lexicon-tabs {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  overflow-x: auto;\n  padding-bottom: 6px;\n  border-bottom: 1px solid var(--scout-line);\n  scrollbar-width: none;\n}\n\n.scout-lexicon-tabs::-webkit-scrollbar {\n  display: none;\n}\n\n.scout-lexicon-tab {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  flex: 0 0 auto;\n  padding: 3px 7px;\n  border: 1px solid transparent;\n  border-radius: 5px;\n  background: transparent;\n  color: var(--scout-muted);\n  font-size: 11px;\n  line-height: 1.3;\n  cursor: pointer;\n  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;\n}\n\n.scout-lexicon-tab:hover {\n  background: rgba(255, 255, 255, 0.75);\n  color: var(--scout-ink);\n}\n\n.scout-lexicon-tab.is-active {\n  border-color: var(--scout-line);\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-weight: 600;\n}\n\n.scout-lexicon-tab-count {\n  font-size: 9.5px;\n  font-weight: 500;\n  color: var(--scout-muted);\n  font-variant-numeric: tabular-nums;\n}\n\n.scout-lexicon-tab-count[hidden] {\n  display: none;\n}\n\n.scout-lexicon-toolbar {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin-top: 6px;\n}\n\n.scout-lexicon-toolbar[hidden] {\n  display: none;\n}\n\n.scout-lexicon-search {\n  position: relative;\n  display: flex;\n  align-items: center;\n  flex: 1;\n  min-width: 0;\n}\n\n.scout-lexicon-search .lucide {\n  position: absolute;\n  left: 7px;\n  width: 11.5px;\n  height: 11.5px;\n  color: var(--scout-muted);\n  pointer-events: none;\n}\n\n.scout-lexicon-filter {\n  width: 100%;\n  height: 25px;\n  padding: 2px 7px 2px 24px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 11px;\n  line-height: 1.3;\n  outline: none;\n}\n\n.scout-lexicon-filter:focus {\n  border-color: var(--scout-accent);\n}\n\n.scout-lexicon-refresh {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 25px;\n  height: 25px;\n  flex: 0 0 auto;\n  padding: 0;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: var(--scout-panel);\n  color: var(--scout-muted);\n  cursor: pointer;\n  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;\n}\n\n.scout-lexicon-refresh .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-lexicon-refresh:hover:not(:disabled) {\n  border-color: #c5d3f6;\n  color: var(--scout-accent);\n}\n\n.scout-lexicon-refresh:disabled {\n  cursor: not-allowed;\n  opacity: 0.6;\n}\n\n.scout-lexicon-refresh.is-spinning .lucide {\n  animation: scout-lexicon-spin 0.8s linear infinite;\n}\n\n@keyframes scout-lexicon-spin {\n  to {\n    transform: rotate(360deg);\n  }\n}\n\n.scout-lexicon-status {\n  margin-top: 6px;\n  font-size: 10.5px;\n  line-height: 1.4;\n  color: var(--scout-muted);\n}\n\n.scout-lexicon-status[data-tone="warn"] {\n  color: var(--scout-warn);\n}\n\n.scout-lexicon-status[data-tone="error"] {\n  color: var(--scout-bad);\n}\n\n.scout-lexicon-status[hidden] {\n  display: none;\n}\n\n.scout-lexicon-body {\n  margin-top: 7px;\n}\n\n.scout-lexicon-chips {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  max-height: 146px;\n  overflow-y: auto;\n  padding-right: 2px;\n}\n\n.scout-lexicon-chip {\n  display: inline-flex;\n  align-items: center;\n  max-width: 100%;\n  padding: 2.5px 7.5px;\n  border: 1px solid var(--scout-line);\n  border-radius: 999px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 11px;\n  line-height: 1.35;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  cursor: pointer;\n  transition: transform 80ms ease, border-color 120ms ease, background-color 120ms ease, color 120ms ease;\n}\n\n.scout-lexicon-chip[data-category="characters"] {\n  border-color: #d2e0fb;\n  background: #f1f6ff;\n  color: #1e40af;\n}\n\n.scout-lexicon-chip[data-category="actors"] {\n  border-color: #c7e9e0;\n  background: #effaf7;\n  color: #0f766e;\n}\n\n.scout-lexicon-chip[data-category="staff"] {\n  border-color: #eedbbb;\n  background: #fcf6ec;\n  color: #92400e;\n}\n\n.scout-lexicon-chip[data-category="tags"] {\n  border-color: #dfd8f6;\n  background: #f6f3fd;\n  color: #5b21b6;\n}\n\n.scout-lexicon-chip[data-category="dimensions"] {\n  border-color: #d8ddd8;\n  background: var(--scout-panel);\n  color: #3f4842;\n}\n\n.scout-lexicon-chip:hover {\n  filter: brightness(0.96);\n}\n\n.scout-lexicon-chip:active {\n  transform: scale(0.97);\n}\n\n.scout-lexicon-chip.is-inserted {\n  border-color: var(--scout-good);\n  background: var(--scout-good);\n  color: #fff;\n}\n\n.scout-lexicon-chip.is-copied {\n  border-color: #0f766e;\n  background: #0f766e;\n  color: #fff;\n}\n\n.scout-lexicon-more {\n  display: inline-flex;\n  margin-top: 6px;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  color: var(--scout-accent);\n  font-size: 11px;\n  cursor: pointer;\n}\n\n.scout-lexicon-more:hover {\n  text-decoration: underline;\n  text-underline-offset: 2px;\n}\n\n.scout-lexicon-summary {\n  max-height: 132px;\n  overflow-y: auto;\n  padding: 8px 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 11.5px;\n  line-height: 1.6;\n  white-space: pre-wrap;\n  word-break: break-word;\n  user-select: text;\n}\n\n.scout-lexicon-summary-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 6px;\n  margin-top: 6px;\n}\n\n.scout-lexicon-copy-btn {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  height: 25px;\n  padding: 0 9px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: var(--scout-panel);\n  color: var(--scout-ink);\n  font-size: 11px;\n  cursor: pointer;\n  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;\n}\n\n.scout-lexicon-copy-btn .lucide {\n  width: 11.5px;\n  height: 11.5px;\n}\n\n.scout-lexicon-copy-btn:hover:not(:disabled) {\n  border-color: #0f766e;\n  background: #f0fdfa;\n  color: #0f766e;\n}\n\n.scout-lexicon-copy-btn.is-copied {\n  border-color: #0f766e;\n  background: #0f766e;\n  color: #fff;\n}\n\n.scout-lexicon-copy-btn:disabled {\n  cursor: not-allowed;\n  opacity: 0.5;\n}\n\n.scout-lexicon-empty {\n  padding: 8px 4px;\n  color: var(--scout-muted);\n  font-size: 11px;\n  text-align: center;\n}\n\n.scout-lexicon-hint {\n  margin-top: 6px;\n  padding-top: 5px;\n  border-top: 1px dashed var(--scout-line);\n  color: var(--scout-muted);\n  font-size: 10px;\n  line-height: 1.3;\n}\n\n.scout-lexicon-hint[hidden] {\n  display: none;\n}\n\n.scout-review-head-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.scout-ai-review-toggle[hidden] {\n  display: none;\n}\n\n.scout-ai-review-toggle.is-loading .lucide:first-child {\n  animation: scout-spin 1.1s linear infinite;\n}\n\n.scout-ai-review-dot {\n  width: 5px;\n  height: 5px;\n  border-radius: 999px;\n  background: var(--scout-accent);\n  flex: 0 0 auto;\n}\n\n.scout-ai-review-dot[hidden] {\n  display: none;\n}\n\n.scout-ai-review-dot.is-loading {\n  opacity: 0.55;\n  animation: scout-ai-pulse 1s ease-in-out infinite;\n}\n\n@keyframes scout-ai-pulse {\n  0%, 100% { opacity: 0.35; }\n  50% { opacity: 1; }\n}\n\n.scout-ai-review {\n  display: flex;\n  flex-direction: column;\n  gap: 7px;\n}\n\n.scout-ai-review-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding-bottom: 6px;\n  border-bottom: 1px solid var(--scout-line);\n}\n\n.scout-ai-review-context-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 6px 10px;\n  padding: 5px 8px;\n  border-radius: 8px;\n  background: color-mix(in srgb, var(--scout-surface-muted, rgba(127, 127, 127, 0.08)) 85%, transparent);\n  border: 1px solid var(--scout-line);\n  font-size: 11px;\n  color: var(--scout-muted);\n}\n\n.scout-ai-review-context-bar[hidden] {\n  display: none;\n}\n\n.scout-ai-review-context-toggles {\n  display: inline-flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n.scout-ai-review-context-label {\n  font-weight: 600;\n  color: var(--scout-muted);\n}\n\n.scout-ai-review-context-check {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  cursor: pointer;\n  color: var(--scout-text);\n  user-select: none;\n}\n\n.scout-ai-review-context-check input {\n  margin: 0;\n  width: 13px;\n  height: 13px;\n  accent-color: var(--scout-accent);\n  cursor: pointer;\n}\n\n.scout-ai-review-context-hint {\n  font-size: 10.5px;\n  color: var(--scout-muted);\n  opacity: 0.85;\n}\n\n.scout-ai-review-context-hint[hidden] {\n  display: none;\n}\n\n.scout-ai-review-context-limit {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  padding: 1px 4px;\n  border-radius: 4px;\n  font: inherit;\n  font-size: 10.5px;\n  color: var(--scout-muted);\n  cursor: pointer;\n  text-decoration: underline dotted;\n  text-underline-offset: 2px;\n}\n\n.scout-ai-review-context-limit:hover {\n  color: var(--scout-accent);\n}\n\n.scout-ai-review-tabs {\n  padding-bottom: 0;\n  border-bottom: 0;\n}\n\n.scout-ai-review-tools {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  flex: 0 0 auto;\n}\n\n.scout-ai-review-undo {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 5px 7px;\n  border: 1px solid #c5d3f6;\n  border-radius: 6px;\n  background: var(--scout-accent-soft);\n  color: var(--scout-text);\n  font-size: 11px;\n}\n\n.scout-ai-review-undo[hidden] {\n  display: none;\n}\n\n.scout-ai-review-undo-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n}\n\n.scout-ai-review-dismiss {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 20px;\n  height: 20px;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: transparent;\n  color: var(--scout-muted);\n  cursor: pointer;\n}\n\n.scout-ai-review-dismiss:hover {\n  background: rgba(15, 23, 42, 0.06);\n  color: var(--scout-text);\n}\n\n.scout-ai-review-dismiss .lucide {\n  width: 12px;\n  height: 12px;\n}\n\n.scout-ai-review-polish-controls {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n}\n\n.scout-ai-review-polish-controls[hidden] {\n  display: none;\n}\n\n.scout-ai-review-polish-bar {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.scout-ai-review-tweak-input {\n  flex: 1 1 auto;\n  min-width: 0;\n  padding: 5px 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-text);\n  font-size: 11.5px;\n  font-family: inherit;\n  outline: none;\n}\n\n.scout-ai-review-tweak-input:focus {\n  border-color: var(--scout-accent);\n}\n\n.scout-ai-review-tweaks {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px;\n}\n\n.scout-ai-review-tweak-chip {\n  padding: 2px 7px;\n  border: 1px solid var(--scout-line);\n  border-radius: 999px;\n  background: var(--scout-panel);\n  color: var(--scout-muted);\n  font-size: 10.5px;\n  line-height: 1.4;\n  cursor: pointer;\n  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;\n}\n\n.scout-ai-review-tweak-chip:hover,\n.scout-ai-review-tweak-chip.is-active {\n  border-color: #b7caf7;\n  background: var(--scout-accent-soft);\n  color: var(--scout-accent);\n}\n\n.scout-ai-review-body {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.scout-ai-review-status {\n  padding: 8px 4px;\n  color: var(--scout-muted);\n  font-size: 11.5px;\n  line-height: 1.5;\n  text-align: center;\n}\n\n.scout-ai-review-empty {\n  display: flex;\n  flex-direction: column;\n  align-items: flex-start;\n  gap: 6px;\n  padding: 7px 8px;\n  border: 1px dashed var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n  color: var(--scout-muted);\n  font-size: 11.5px;\n  line-height: 1.5;\n}\n\n.scout-ai-review-empty p {\n  margin: 0;\n}\n\n.scout-ai-review-empty.is-error {\n  border-color: #f3c6c6;\n  color: #b42318;\n  background: #fff7f7;\n}\n\n.scout-ai-review-summary {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 6px 8px;\n  border: 1px solid #d5e0fa;\n  border-radius: 6px;\n  background: var(--scout-accent-soft);\n  color: var(--scout-text);\n  font-size: 11.5px;\n  line-height: 1.45;\n}\n\n.scout-ai-review-summary-copy {\n  display: flex;\n  align-items: baseline;\n  gap: 5px;\n  min-width: 0;\n  word-break: break-word;\n}\n\n.scout-ai-review-summary-label {\n  flex: 0 0 auto;\n  padding: 0 5px;\n  border-radius: 4px;\n  background: var(--scout-panel);\n  color: var(--scout-accent);\n  font-size: 10.5px;\n  font-weight: 600;\n}\n\n.scout-ai-review-list {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.scout-ai-review-card {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  padding: 7px 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 6px;\n  background: var(--scout-panel);\n}\n\n.scout-ai-review-card-head {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 5px;\n}\n\n.scout-ai-review-tag {\n  padding: 1px 6px;\n  border-radius: 4px;\n  background: var(--scout-bg);\n  border: 1px solid var(--scout-line);\n  color: var(--scout-muted);\n  font-size: 10.5px;\n  font-weight: 500;\n  line-height: 1.4;\n}\n\n.scout-ai-review-note {\n  color: var(--scout-muted);\n  font-size: 10.5px;\n  line-height: 1.4;\n}\n\n.scout-ai-review-text {\n  margin: 0;\n  color: var(--scout-text);\n  font-size: 12px;\n  line-height: 1.55;\n  white-space: pre-wrap;\n  word-break: break-word;\n}\n\n.scout-ai-review-card-actions {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.scout-ai-review-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 3px;\n  padding: 3px 8px;\n  border: 1px solid var(--scout-line);\n  border-radius: 5px;\n  background: var(--scout-panel);\n  color: var(--scout-text);\n  font-size: 11px;\n  font-family: inherit;\n  line-height: 1.35;\n  cursor: pointer;\n  flex: 0 0 auto;\n  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;\n}\n\n.scout-ai-review-btn .lucide {\n  width: 11px;\n  height: 11px;\n}\n\n.scout-ai-review-btn:hover:not(:disabled) {\n  border-color: #c5d3f6;\n  background: var(--scout-accent-soft);\n  color: var(--scout-accent);\n}\n\n.scout-ai-review-btn-primary {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n  color: #fff;\n}\n\n.scout-ai-review-btn-primary:hover:not(:disabled) {\n  border-color: var(--scout-accent);\n  background: var(--scout-accent);\n  color: #fff;\n  filter: brightness(0.95);\n}\n\n.scout-ai-review-btn-ghost {\n  border-color: transparent;\n  background: transparent;\n  color: var(--scout-muted);\n  padding: 2px 5px;\n}\n\n.scout-ai-review-btn-ghost:hover:not(:disabled) {\n  border-color: transparent;\n  background: rgba(15, 23, 42, 0.05);\n  color: var(--scout-text);\n}\n\n.scout-ai-review-btn.is-copied {\n  color: #0f766e;\n}\n\n.scout-ai-review-btn:disabled {\n  cursor: not-allowed;\n  opacity: 0.55;\n}\n\n.scout-ai-review-meta {\n  color: var(--scout-muted);\n  font-size: 10.5px;\n  line-height: 1.3;\n  text-align: right;\n}\n\n.scout-field-grid-3 {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n';
 
   // src/ui/panel.js
+  var WATCHING_SHELF_CACHE_KEY = "bangumi-scout.watching-shelf.v1";
+  var WATCHING_SHELF_CACHE_TTL_MS = 2 * 60 * 1e3;
+  function readStorageRaw(key, fallback = "") {
+    if (typeof GM_getValue === "function") {
+      return GM_getValue(key, fallback);
+    }
+    try {
+      return localStorage.getItem(key) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function writeStorageRaw(key, value) {
+    if (typeof GM_setValue === "function") {
+      GM_setValue(key, value);
+      return;
+    }
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+    }
+  }
+  function watchingRecordToItem(record) {
+    const sites = {};
+    const ext = record?.externalIds ?? {};
+    if (ext.bangumi) {
+      sites.bangumi = String(ext.bangumi);
+    }
+    if (ext.bilibiliSeason) {
+      sites.bilibili = String(ext.bilibiliSeason);
+    }
+    if (ext.bilibiliMedia) {
+      sites.bilibiliMedia = String(ext.bilibiliMedia);
+    }
+    if (ext.anilist) {
+      sites.anilist = String(ext.anilist);
+    }
+    if (ext.mal) {
+      sites.mal = String(ext.mal);
+    }
+    const matchedTitle = String(record?.matchedTitle ?? record?.match?.matchedTitle ?? "").trim();
+    const displayTitle = String(record?.title ?? "").trim() || matchedTitle;
+    const names = [...new Set([displayTitle, matchedTitle].filter(Boolean))];
+    return {
+      id: String(record.id),
+      title: matchedTitle || displayTitle,
+      titleTranslate: displayTitle ? { "zh-Hans": [displayTitle] } : {},
+      names,
+      coverUrl: normalizeCoverUrl(record?.coverUrl),
+      sites,
+      season: record?.season ?? null,
+      begin: record?.season?.begin ?? "",
+      end: record?.season?.end ?? "",
+      year: record?.season?.year ?? null,
+      type: "tv"
+    };
+  }
+  function watchingRecordMatchesItem(record, targetId, item = null) {
+    const cleanedTarget = String(targetId ?? "").trim();
+    if (cleanedTarget && String(record?.id ?? "") === cleanedTarget) {
+      return true;
+    }
+    const ext = record?.externalIds ?? {};
+    const sites = item?.sites ?? {};
+    if (ext.bangumi && sites.bangumi && String(ext.bangumi) === String(sites.bangumi)) {
+      return true;
+    }
+    if (ext.bilibiliSeason && sites.bilibili && String(ext.bilibiliSeason) === String(sites.bilibili)) {
+      return true;
+    }
+    if (ext.anilist && sites.anilist && String(ext.anilist) === String(sites.anilist)) {
+      return true;
+    }
+    if (ext.mal && sites.mal && String(ext.mal) === String(sites.mal)) {
+      return true;
+    }
+    return false;
+  }
   var TYPE_LABELS = {
     tv: "TV",
     web: "WEB",
@@ -8818,6 +11870,8 @@ Source: Bilibili follow page in Tampermonkey`,
       this.coverResolver = options.coverResolver;
       this.episodeCountResolver = options.episodeCountResolver;
       this.mangaSourceResolver = options.mangaSourceResolver;
+      this.reviewLexiconResolver = options.reviewLexiconResolver;
+      this.reviewAiService = options.reviewAiService ?? createReviewAiService();
       this.githubRecords = options.githubRecords;
       this.siteMode = options.siteMode === SITE_MODES.PASSIVE ? SITE_MODES.PASSIVE : SITE_MODES.FLOATING;
       this.onOpen = options.onOpen;
@@ -8832,6 +11886,48 @@ Source: Bilibili follow page in Tampermonkey`,
       this.recordItem = null;
       this.recognitionDraftPageUrl = null;
       this.recognitionDraftCrossPage = false;
+      this.autoRestoredDraft = false;
+      this.watchingOverviewRecords = [];
+      this.watchingOverviewPage = 0;
+      this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+      this.watchingOverviewLoading = false;
+      this.watchingOverviewRequestId = 0;
+      this.watchingCopyTimers = /* @__PURE__ */ new WeakMap();
+      this.watchingCompletingIds = /* @__PURE__ */ new Set();
+      this.pendingWatchingSeed = null;
+      this.reviewSelectionRange = null;
+      this.reviewLexiconOpen = false;
+      this.reviewLexiconTab = "all";
+      this.reviewLexiconFilter = "";
+      this.reviewLexiconExpanded = /* @__PURE__ */ new Set();
+      this.reviewLexiconLoading = false;
+      this.reviewLexiconError = false;
+      this.reviewLexiconPartial = false;
+      this.reviewLexiconItemId = null;
+      this.reviewLexiconData = null;
+      this.reviewLexiconRequestId = 0;
+      this.reviewLexiconFlashTimers = /* @__PURE__ */ new WeakMap();
+      this.reviewAiOpen = false;
+      this.reviewAiMode = REVIEW_AI_MODES.SUGGEST;
+      this.reviewAiModeTouchedItemId = null;
+      this.reviewAiItemId = null;
+      this.reviewAiSuggestLoading = false;
+      this.reviewAiSuggestError = "";
+      this.reviewAiSuggestData = null;
+      this.reviewAiSuggestFromCache = false;
+      this.reviewAiSuggestContextMeta = null;
+      this.reviewAiSuggestKey = null;
+      this.reviewAiSuggestRequestId = 0;
+      this.reviewAiAutoTriggeredItemId = null;
+      this.reviewAiPolishLoading = false;
+      this.reviewAiPolishError = "";
+      this.reviewAiPolishData = null;
+      this.reviewAiPolishContextMeta = null;
+      this.reviewAiPolishTweak = "";
+      this.reviewAiPolishRequestId = 0;
+      this.reviewAiUndoValue = null;
+      this.reviewAiCopyTimers = /* @__PURE__ */ new WeakMap();
+      this.recordRemoteLoadInFlight = false;
       this.recordRating = null;
       this.recordMode = WATCH_MODES.ARCHIVED;
       this.recordModeSource = "auto";
@@ -8840,6 +11936,11 @@ Source: Bilibili follow page in Tampermonkey`,
       this.recordWatchedEpisode = null;
       this.recordTotalEpisodes = null;
       this.recordTotalEpisodesSource = "idle";
+      this.recordAiredEpisodes = null;
+      this.recordAiredEpisodesSource = "idle";
+      this.recordEpisodesCompleted = false;
+      this.pendingCatchUpToLatest = false;
+      this.episodeLatestIconState = "latest";
       this.episodePickerOpen = false;
       this.episodePickerPage = 0;
       this.episodeLoadRequestId = 0;
@@ -9346,10 +12447,19 @@ Source: Bilibili follow page in Tampermonkey`,
         Search,
         () => this.showManualSearch()
       );
+      this.watchingBackButton = button(
+        "在追列表",
+        Tv,
+        () => {
+          this.showWatchingOverview(this.watchingOverviewRecords);
+        }
+      );
+      this.watchingBackButton.hidden = true;
       this.resultActions = element("div", { className: "scout-actions" }, [
         this.rescanButton,
         this.aiButton,
-        this.manualSearchButton
+        this.manualSearchButton,
+        this.watchingBackButton
       ]);
       this.siteLink = element("a", {
         className: "scout-button",
@@ -9616,33 +12726,18 @@ Source: Bilibili follow page in Tampermonkey`,
         ),
         this.recordModeHint
       ]);
-      this.watchingBannerText = element("span", {
-        className: "scout-watching-banner-text",
-        text: "当前正在追"
+      this.episodeRowLabel = element("span", {
+        className: "scout-episode-label",
+        text: "追番进度"
       });
-      this.quickArchiveButton = button(
-        "追完归档",
-        Archive,
-        () => this.quickArchiveWatchingRecord()
-      );
-      this.quickArchiveButton.classList.add("scout-quick-archive");
-      this.watchingBanner = element(
-        "div",
-        {
-          className: "scout-watching-banner",
-          attrs: { hidden: "" }
-        },
-        [
-          element("div", { className: "scout-watching-banner-copy" }, [
-            icon(Tv),
-            this.watchingBannerText
-          ]),
-          this.quickArchiveButton
-        ]
-      );
       this.episodeValue = element("span", {
         className: "scout-record-value scout-episode-value",
         text: "未记录"
+      });
+      this.episodeSubHint = element("span", {
+        className: "scout-episode-sub",
+        text: "",
+        attrs: { hidden: "" }
       });
       this.episodeDecButton = element(
         "button",
@@ -9656,18 +12751,23 @@ Source: Bilibili follow page in Tampermonkey`,
         },
         [icon(Minus), "1"]
       );
-      this.episodeIncLabel = element("span", { text: "1 集" });
-      this.episodeIncButton = element(
+      this.episodeLatestIcon = element(
+        "span",
+        { className: "scout-episode-latest-icon", attrs: { "aria-hidden": "true" } },
+        [icon(FastForward)]
+      );
+      this.episodeLatestLabel = element("span", { text: "追至最新" });
+      this.episodeLatestButton = element(
         "button",
         {
           className: "scout-episode-quick-next",
           attrs: {
             type: "button",
-            "aria-label": "增加一集"
+            "aria-label": "追至最新已播集数"
           },
-          on: { click: () => this.stepWatchedEpisode(1) }
+          on: { click: () => this.catchUpToLatestEpisode() }
         },
-        [icon(Plus), this.episodeIncLabel]
+        [this.episodeLatestIcon, this.episodeLatestLabel]
       );
       this.episodePickerToggleLabel = element("span", { text: "选集" });
       this.episodePickerToggleButton = element(
@@ -9787,6 +12887,10 @@ Source: Bilibili follow page in Tampermonkey`,
           this.episodeSourceHint
         ]
       );
+      this.episodeControls = element("div", { className: "scout-episode-controls" }, [
+        this.episodeLatestButton,
+        this.episodePickerToggleButton
+      ]);
       this.episodeRow = element(
         "div",
         {
@@ -9796,13 +12900,14 @@ Source: Bilibili follow page in Tampermonkey`,
         [
           element("div", { className: "scout-episode-head" }, [
             element("div", { className: "scout-episode-meta" }, [
-              element("span", { className: "scout-range-label", text: "追番进度" }),
-              this.episodeValue
+              element("div", { className: "scout-episode-primary" }, [
+                icon(Tv),
+                this.episodeRowLabel,
+                this.episodeValue
+              ]),
+              this.episodeSubHint
             ]),
-            element("div", { className: "scout-episode-controls" }, [
-              this.episodeIncButton,
-              this.episodePickerToggleButton
-            ])
+            this.episodeControls
           ]),
           this.episodePicker
         ]
@@ -9842,6 +12947,64 @@ Source: Bilibili follow page in Tampermonkey`,
           return ratingButton;
         })
       );
+      this.reviewLexiconToggle = element(
+        "button",
+        {
+          className: "scout-lexicon-toggle",
+          attrs: {
+            type: "button",
+            "aria-expanded": "false",
+            title: "展开或收起评价词盘"
+          },
+          on: {
+            mousedown: (event) => {
+              this.captureReviewSelection();
+              event.preventDefault();
+            },
+            click: () => this.toggleReviewLexicon()
+          }
+        },
+        [
+          icon(BookOpen),
+          element("span", { text: "词盘" }),
+          icon(ChevronDown, "scout-lexicon-toggle-caret")
+        ]
+      );
+      this.reviewAiToggleDot = element("span", {
+        className: "scout-ai-review-dot",
+        attrs: { hidden: "", "aria-hidden": "true" }
+      });
+      this.reviewAiToggle = element(
+        "button",
+        {
+          className: "scout-lexicon-toggle scout-ai-review-toggle",
+          attrs: {
+            type: "button",
+            "aria-expanded": "false",
+            title: "展开或收起 AI 评价助手"
+          },
+          on: {
+            mousedown: (event) => {
+              this.captureReviewSelection();
+              event.preventDefault();
+            },
+            click: () => this.toggleReviewAi()
+          }
+        },
+        [
+          icon(Sparkles),
+          element("span", { text: "AI 评价" }),
+          this.reviewAiToggleDot,
+          icon(ChevronDown, "scout-lexicon-toggle-caret")
+        ]
+      );
+      this.reviewHead = element("div", { className: "scout-review-head" }, [
+        element("span", { className: "scout-range-label", text: "短评" }),
+        element("div", { className: "scout-review-head-actions" }, [
+          this.reviewLexiconToggle,
+          this.reviewAiToggle
+        ])
+      ]);
       this.reviewInput = element("textarea", {
         className: "scout-review",
         name: "personal.review",
@@ -9850,18 +13013,359 @@ Source: Bilibili follow page in Tampermonkey`,
         placeholder: "写下你的评价或备注",
         attrs: { "aria-label": "个人评价" },
         on: {
-          focus: () => this.enterRecordReviewEdit(),
-          blur: () => setTimeout(() => this.renderRecordReview(), 80),
+          focus: () => this.enterRecordReviewEdit({ preserveSelection: true }),
+          keyup: () => this.captureReviewSelection(),
+          mouseup: () => this.captureReviewSelection(),
+          select: () => this.captureReviewSelection(),
+          blur: () => {
+            this.captureReviewSelection();
+            setTimeout(() => {
+              if (!this.reviewLexiconOpen && !this.reviewAiOpen) {
+                this.renderRecordReview();
+              }
+            }, 80);
+          },
           input: () => {
+            this.captureReviewSelection();
             this.enterRecordFocusMode();
             this.recordDirty = true;
             this.setRecordStatus("正在缓存本机草稿", "progress");
             this.clearDuplicateWarning();
             this.clearDeleteArchivedConfirm();
+            if (this.reviewAiUndoValue !== null) {
+              this.reviewAiUndoValue = null;
+            }
+            if (this.reviewAiOpen) {
+              this.renderReviewAi();
+            }
             this.scheduleRecognitionDraftSave();
           }
         }
       });
+      this.reviewLexiconTabButtons = /* @__PURE__ */ new Map();
+      this.reviewLexiconTabs = element(
+        "div",
+        {
+          className: "scout-lexicon-tabs",
+          attrs: { role: "tablist", "aria-label": "词盘分类" }
+        },
+        LEXICON_CATEGORIES.map((category) => {
+          const countNode = element("span", {
+            className: "scout-lexicon-tab-count",
+            attrs: { hidden: "" }
+          });
+          const tabButton = element(
+            "button",
+            {
+              className: "scout-lexicon-tab",
+              dataset: { tab: category.id },
+              attrs: {
+                type: "button",
+                role: "tab",
+                "aria-selected": category.id === "all" ? "true" : "false"
+              },
+              on: {
+                click: () => {
+                  this.reviewLexiconTab = category.id;
+                  this.renderReviewLexicon();
+                }
+              }
+            },
+            [category.label, countNode]
+          );
+          this.reviewLexiconTabButtons.set(category.id, {
+            button: tabButton,
+            countNode
+          });
+          return tabButton;
+        })
+      );
+      this.reviewLexiconFilterInput = element("input", {
+        type: "search",
+        className: "scout-lexicon-filter",
+        placeholder: "筛选词条…",
+        autocomplete: "off",
+        attrs: { "aria-label": "筛选词条" },
+        on: {
+          input: () => {
+            this.reviewLexiconFilter = this.reviewLexiconFilterInput.value;
+            this.renderReviewLexicon();
+          },
+          keydown: (event) => {
+            if (event.key === "Escape" && this.reviewLexiconFilterInput.value) {
+              event.stopPropagation();
+              this.reviewLexiconFilter = "";
+              this.reviewLexiconFilterInput.value = "";
+              this.renderReviewLexicon();
+            }
+          }
+        }
+      });
+      this.reviewLexiconRefreshButton = iconButton(
+        "刷新词盘数据",
+        RefreshCw,
+        () => this.loadReviewLexicon({ force: true }),
+        "scout-lexicon-refresh"
+      );
+      this.reviewLexiconToolbar = element(
+        "div",
+        { className: "scout-lexicon-toolbar" },
+        [
+          element("label", { className: "scout-lexicon-search" }, [
+            icon(Search),
+            this.reviewLexiconFilterInput
+          ]),
+          this.reviewLexiconRefreshButton
+        ]
+      );
+      this.reviewLexiconStatus = element("div", {
+        className: "scout-lexicon-status",
+        attrs: { hidden: "" }
+      });
+      this.reviewLexiconBody = element("div", {
+        className: "scout-lexicon-body"
+      });
+      this.reviewLexiconHint = element("div", {
+        className: "scout-lexicon-hint",
+        text: "点击插入光标处 · Alt/Option+点击复制"
+      });
+      this.reviewLexiconPanel = element(
+        "div",
+        {
+          className: "scout-lexicon",
+          attrs: {
+            hidden: "",
+            role: "region",
+            "aria-label": "评价词盘"
+          }
+        },
+        [
+          this.reviewLexiconTabs,
+          this.reviewLexiconToolbar,
+          this.reviewLexiconStatus,
+          this.reviewLexiconBody,
+          this.reviewLexiconHint
+        ]
+      );
+      this.reviewAiTabButtons = /* @__PURE__ */ new Map();
+      this.reviewAiTabs = element(
+        "div",
+        {
+          className: "scout-lexicon-tabs scout-ai-review-tabs",
+          attrs: { role: "tablist", "aria-label": "AI 评价模式" }
+        },
+        [
+          { id: REVIEW_AI_MODES.SUGGEST, label: "参考评价" },
+          { id: REVIEW_AI_MODES.POLISH, label: "润色草稿" }
+        ].map((tab) => {
+          const tabButton = element(
+            "button",
+            {
+              className: "scout-lexicon-tab",
+              dataset: { aiTab: tab.id },
+              attrs: {
+                type: "button",
+                role: "tab",
+                "aria-selected": tab.id === this.reviewAiMode ? "true" : "false"
+              },
+              on: {
+                click: () => this.setReviewAiMode(tab.id)
+              }
+            },
+            [tab.label]
+          );
+          this.reviewAiTabButtons.set(tab.id, tabButton);
+          return tabButton;
+        })
+      );
+      this.reviewAiRefreshButton = iconButton(
+        "重新生成参考评价",
+        RefreshCw,
+        () => this.loadReviewAiSuggestions({ force: true }),
+        "scout-lexicon-refresh"
+      );
+      this.reviewAiSettingsButton = iconButton(
+        "AI 评价设置",
+        Settings2,
+        () => this.openSettings({ focus: "aiReview" }),
+        "scout-lexicon-refresh"
+      );
+      this.reviewAiHead = element(
+        "div",
+        { className: "scout-ai-review-head" },
+        [
+          this.reviewAiTabs,
+          element("div", { className: "scout-ai-review-tools" }, [
+            this.reviewAiRefreshButton,
+            this.reviewAiSettingsButton
+          ])
+        ]
+      );
+      this.reviewAiQuickCommentsToggle = element("input", {
+        type: "checkbox",
+        attrs: { "aria-label": "附带当前页评论" },
+        on: {
+          change: () => this.updateAiReviewContextOption({
+            includePageComments: this.reviewAiQuickCommentsToggle.checked
+          })
+        }
+      });
+      this.reviewAiQuickPageTextToggle = element("input", {
+        type: "checkbox",
+        attrs: { "aria-label": "附带清洗后的页面文本" },
+        on: {
+          change: () => this.updateAiReviewContextOption({
+            includePageText: this.reviewAiQuickPageTextToggle.checked
+          })
+        }
+      });
+      this.reviewAiQuickLimitButton = element("button", {
+        className: "scout-ai-review-context-limit",
+        attrs: { type: "button", title: "前往设置调整页面语料上限字符数" },
+        on: { click: () => this.openSettings({ focus: "aiReviewPageContext" }) }
+      });
+      this.reviewAiContextHint = element("span", {
+        className: "scout-ai-review-context-hint",
+        text: "非当前页",
+        attrs: { hidden: "", title: "当前展示的是其他作品的记录，不会抓取本页 DOM 语料" }
+      });
+      this.reviewAiContextBar = element(
+        "div",
+        { className: "scout-ai-review-context-bar", attrs: { hidden: "" } },
+        [
+          element("div", { className: "scout-ai-review-context-toggles" }, [
+            element("span", { className: "scout-ai-review-context-label", text: "语料" }),
+            element(
+              "label",
+              {
+                className: "scout-ai-review-context-check",
+                attrs: { title: "附带当前页清洗后的评论（支持 B 站评论区与番剧短评）" }
+              },
+              [this.reviewAiQuickCommentsToggle, element("span", { text: "评论" })]
+            ),
+            element(
+              "label",
+              {
+                className: "scout-ai-review-context-check",
+                attrs: { title: "附带当前页清洗后的正文与讨论文本（自动跳过侧栏推荐与播放器）" }
+              },
+              [this.reviewAiQuickPageTextToggle, element("span", { text: "页面文本" })]
+            ),
+            this.reviewAiContextHint
+          ]),
+          this.reviewAiQuickLimitButton
+        ]
+      );
+      this.reviewAiUndoButton = element(
+        "button",
+        {
+          className: "scout-ai-review-btn scout-ai-review-btn-ghost",
+          attrs: { type: "button" },
+          on: { click: () => this.undoAiReviewApply() }
+        },
+        [icon(RotateCcw), element("span", { text: "撤销" })]
+      );
+      this.reviewAiUndoDismissButton = element(
+        "button",
+        {
+          className: "scout-ai-review-dismiss",
+          attrs: { type: "button", "aria-label": "关闭撤销提示", title: "关闭" },
+          on: {
+            click: () => {
+              this.reviewAiUndoValue = null;
+              this.renderReviewAi();
+            }
+          }
+        },
+        [icon(X)]
+      );
+      this.reviewAiUndoBar = element(
+        "div",
+        { className: "scout-ai-review-undo", attrs: { hidden: "" } },
+        [
+          element("span", { text: "已填入 AI 内容到短评框" }),
+          element("div", { className: "scout-ai-review-undo-actions" }, [
+            this.reviewAiUndoButton,
+            this.reviewAiUndoDismissButton
+          ])
+        ]
+      );
+      this.reviewAiTweakInput = element("input", {
+        type: "text",
+        className: "scout-ai-review-tweak-input",
+        maxLength: 200,
+        autocomplete: "off",
+        placeholder: "微调要求（可选，如：更简短、提一下配乐）",
+        attrs: { "aria-label": "润色微调要求" },
+        on: {
+          input: () => {
+            this.reviewAiPolishTweak = this.reviewAiTweakInput.value;
+            this.syncReviewAiTweakChips();
+          },
+          keydown: (event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              this.runReviewAiPolish();
+            }
+          }
+        }
+      });
+      this.reviewAiPolishRunButton = element(
+        "button",
+        {
+          className: "scout-ai-review-btn scout-ai-review-btn-primary",
+          attrs: { type: "button" },
+          on: { click: () => this.runReviewAiPolish() }
+        },
+        [icon(Sparkles), element("span", { text: "润色" })]
+      );
+      this.reviewAiTweakChipButtons = POLISH_QUICK_TWEAKS.map(
+        (tweak) => element("button", {
+          className: "scout-ai-review-tweak-chip",
+          text: tweak,
+          dataset: { tweak },
+          attrs: { type: "button" },
+          on: {
+            click: () => {
+              const next = this.reviewAiPolishTweak.trim() === tweak ? "" : tweak;
+              this.reviewAiPolishTweak = next;
+              this.reviewAiTweakInput.value = next;
+              this.syncReviewAiTweakChips();
+              this.reviewAiTweakInput.focus({ preventScroll: true });
+            }
+          }
+        })
+      );
+      this.reviewAiPolishControls = element(
+        "div",
+        { className: "scout-ai-review-polish-controls", attrs: { hidden: "" } },
+        [
+          element("div", { className: "scout-ai-review-polish-bar" }, [
+            this.reviewAiTweakInput,
+            this.reviewAiPolishRunButton
+          ]),
+          element("div", { className: "scout-ai-review-tweaks" }, this.reviewAiTweakChipButtons)
+        ]
+      );
+      this.reviewAiBody = element("div", { className: "scout-ai-review-body" });
+      this.reviewAiPanel = element(
+        "div",
+        {
+          className: "scout-lexicon scout-ai-review",
+          attrs: {
+            hidden: "",
+            role: "region",
+            "aria-label": "AI 评价助手"
+          }
+        },
+        [
+          this.reviewAiHead,
+          this.reviewAiContextBar,
+          this.reviewAiUndoBar,
+          this.reviewAiPolishControls,
+          this.reviewAiBody
+        ]
+      );
       this.reviewDisplayText = element("span", {
         className: "scout-review-display-text"
       });
@@ -9898,6 +13402,14 @@ Source: Bilibili follow page in Tampermonkey`,
         className: "scout-footer-status",
         text: "尚未填写"
       });
+      this.markCompletedButton = button(
+        "标记为已看完",
+        CircleCheck,
+        () => this.savePersonalRecord({ forceArchive: true })
+      );
+      this.markCompletedButton.classList.add("scout-button-complete");
+      this.markCompletedButton.hidden = true;
+      this.markCompletedButton.title = "直接移出正在追，并将当前评分与短评归档到已看完";
       this.saveRecordButton = button(
         "同步到 GitHub",
         Save,
@@ -10055,21 +13567,24 @@ Source: Bilibili follow page in Tampermonkey`,
             ])
           ]),
           this.recordModeBar,
-          this.watchingBanner,
           this.episodeRow,
           element("div", { className: "scout-record-rating-head" }, [
             element("span", { className: "scout-range-label", text: "我的评分" }),
             this.recordRatingValue
           ]),
           ratingOptions,
+          this.reviewHead,
           this.reviewInput,
           this.reviewDisplay,
+          this.reviewLexiconPanel,
+          this.reviewAiPanel,
           this.duplicateWarning,
           this.deleteConfirm,
           element("div", { className: "scout-record-footer" }, [
             this.recordStatus,
             element("div", { className: "scout-record-actions" }, [
               this.clearRecordButton,
+              this.markCompletedButton,
               this.saveRecordButton
             ])
           ]),
@@ -10088,6 +13603,194 @@ Source: Bilibili follow page in Tampermonkey`,
         ]
       );
       this.diagnostics.hidden = true;
+      this.watchingOverviewCount = element("span", {
+        className: "scout-watching-count",
+        text: "0"
+      });
+      this.watchingOverviewHeading = element(
+        "div",
+        { className: "scout-watching-heading" },
+        [
+          element("span", { className: "scout-watching-heading-label", text: "全部在追" }),
+          this.watchingOverviewCount
+        ]
+      );
+      this.watchingFilterButtons = /* @__PURE__ */ new Map();
+      this.watchingFilterBar = element(
+        "div",
+        {
+          className: "scout-watching-filters",
+          attrs: { hidden: "", role: "tablist", "aria-label": "在追列表筛选" }
+        },
+        [
+          { id: WATCHING_SHELF_FILTERS.ALL, label: "全部" },
+          { id: WATCHING_SHELF_FILTERS.WATCHING, label: "在追" },
+          { id: WATCHING_SHELF_FILTERS.PLAN, label: "待看" }
+        ].map((tab) => {
+          const countEl = element("span", { className: "scout-watching-filter-count", text: "0" });
+          const tabBtn = element(
+            "button",
+            {
+              className: `scout-watching-filter-btn${tab.id === WATCHING_SHELF_FILTERS.ALL ? " is-active" : ""}`,
+              dataset: { filter: tab.id },
+              attrs: {
+                type: "button",
+                role: "tab",
+                "aria-selected": tab.id === WATCHING_SHELF_FILTERS.ALL ? "true" : "false"
+              },
+              on: {
+                click: () => {
+                  if (this.watchingOverviewFilter === tab.id) {
+                    return;
+                  }
+                  this.watchingOverviewFilter = tab.id;
+                  this.watchingOverviewPage = 0;
+                  this.renderWatchingOverviewList(this.watchingOverviewRecords);
+                }
+              }
+            },
+            [element("span", { text: tab.label }), countEl]
+          );
+          this.watchingFilterButtons.set(tab.id, { button: tabBtn, countEl });
+          return tabBtn;
+        })
+      );
+      this.watchingOverviewRange = element("span", {
+        className: "scout-watching-range",
+        attrs: { hidden: "" }
+      });
+      this.watchingRefreshIcon = icon(RefreshCw);
+      this.watchingRefreshButton = element(
+        "button",
+        {
+          className: "scout-watching-refresh",
+          attrs: {
+            type: "button",
+            title: "刷新正在追列表",
+            "aria-label": "刷新正在追列表"
+          },
+          on: {
+            click: () => {
+              void this.refreshWatchingOverview({ force: true, showFallbackIfEmpty: true });
+            }
+          }
+        },
+        [this.watchingRefreshIcon]
+      );
+      this.watchingOverviewStatus = element(
+        "div",
+        {
+          className: "scout-watching-skeleton-list",
+          attrs: { hidden: "", role: "status", "aria-label": "正在同步正在追列表" }
+        },
+        Array.from(
+          { length: 4 },
+          () => element("div", { className: "scout-watching-skeleton-card" }, [
+            element("span", { className: "scout-watching-skeleton-thumb" }),
+            element("div", { className: "scout-watching-skeleton-lines" }, [
+              element("span", { className: "scout-watching-skeleton-line is-title" }),
+              element("span", { className: "scout-watching-skeleton-line is-meta" })
+            ]),
+            element("span", { className: "scout-watching-skeleton-action" })
+          ])
+        )
+      );
+      this.watchingOverviewList = element("div", {
+        className: "scout-watching-list",
+        attrs: { role: "list", "aria-label": "正在追的番剧" }
+      });
+      this.watchingPagePrevButton = element(
+        "button",
+        {
+          className: "scout-watching-page-btn",
+          attrs: { type: "button", "aria-label": "上一页" },
+          on: {
+            click: () => this.setWatchingOverviewPage(this.watchingOverviewPage - 1)
+          }
+        },
+        [icon(ChevronLeft), element("span", { text: "上一页" })]
+      );
+      this.watchingPageNumbers = element("div", {
+        className: "scout-watching-page-numbers"
+      });
+      this.watchingPageNextButton = element(
+        "button",
+        {
+          className: "scout-watching-page-btn",
+          attrs: { type: "button", "aria-label": "下一页" },
+          on: {
+            click: () => this.setWatchingOverviewPage(this.watchingOverviewPage + 1)
+          }
+        },
+        [element("span", { text: "下一页" }), icon(ChevronRight)]
+      );
+      this.watchingOverviewPager = element(
+        "nav",
+        {
+          className: "scout-watching-pager",
+          attrs: { hidden: "", "aria-label": "在追列表分页" }
+        },
+        [
+          this.watchingPagePrevButton,
+          this.watchingPageNumbers,
+          this.watchingPageNextButton
+        ]
+      );
+      this.watchingDraftTitleNode = element("span", {
+        className: "scout-watching-draft-title"
+      });
+      this.watchingDraftFallbackButton = element(
+        "button",
+        {
+          className: "scout-watching-draft-link",
+          attrs: { type: "button" },
+          on: {
+            click: () => {
+              const candidate = this.findEligibleCachedDraft({ requirePendingContent: true }) ?? this.findEligibleCachedDraft();
+              this.watchingOverviewSection.hidden = true;
+              if (!candidate || !this.restoreCachedRecognition({ candidate })) {
+                this.showWatchingOverview(this.watchingOverviewRecords);
+                this.showToast("暂无未提交的识别草稿");
+              }
+            }
+          }
+        },
+        [element("span", { text: "继续编辑" }), icon(ChevronRight)]
+      );
+      this.watchingOverviewFooter = element(
+        "div",
+        { className: "scout-watching-overview-footer", attrs: { hidden: "" } },
+        [
+          element("div", { className: "scout-watching-draft-copy" }, [
+            element("span", { className: "scout-watching-draft-badge", text: "草稿" }),
+            this.watchingDraftTitleNode
+          ]),
+          this.watchingDraftFallbackButton
+        ]
+      );
+      this.watchingOverviewSection = element(
+        "section",
+        {
+          className: "scout-section scout-watching-overview",
+          attrs: { hidden: "" }
+        },
+        [
+          element("div", { className: "scout-watching-overview-head" }, [
+            element("div", { className: "scout-watching-head-left" }, [
+              this.watchingOverviewHeading,
+              this.watchingFilterBar
+            ]),
+            element("div", { className: "scout-watching-head-right" }, [
+              this.watchingOverviewRange,
+              this.watchingRefreshButton
+            ])
+          ]),
+          this.watchingOverviewStatus,
+          this.watchingOverviewList,
+          this.watchingOverviewPager,
+          this.watchingOverviewFooter
+        ]
+      );
       this.resultHead = element("div", { className: "scout-result-head" }, [
         this.coverFrame,
         element("div", { className: "scout-result-copy" }, [
@@ -10111,6 +13814,7 @@ Source: Bilibili follow page in Tampermonkey`,
         }
       }, [
         this.resultHead,
+        this.watchingOverviewSection,
         this.manualSearchSection,
         this.batchSection,
         this.resultListSection,
@@ -10240,6 +13944,138 @@ Source: Bilibili follow page in Tampermonkey`,
         max: "16000",
         step: "500"
       });
+      this.aiReviewEnabled = element("input", {
+        type: "checkbox",
+        name: "aiReview.enabled",
+        checked: settings.aiReview.enabled,
+        on: { change: () => this.syncSettingsDisabledState() }
+      });
+      this.aiReviewAutoSummarize = element("input", {
+        type: "checkbox",
+        name: "aiReview.autoSummarize",
+        checked: settings.aiReview.autoSummarize
+      });
+      this.aiReviewAutoGenerateOnOpen = element("input", {
+        type: "checkbox",
+        name: "aiReview.autoGenerateOnOpen",
+        checked: settings.aiReview.autoGenerateOnOpen
+      });
+      this.aiReviewShowSummary = element("input", {
+        type: "checkbox",
+        name: "aiReview.showSummary",
+        checked: settings.aiReview.showSummary
+      });
+      this.aiReviewStyle = element(
+        "select",
+        { className: "scout-select", name: "aiReview.style" },
+        REVIEW_AI_STYLE_OPTIONS.map(
+          (option2) => element("option", { value: option2.id, text: option2.label })
+        )
+      );
+      this.aiReviewLength = element(
+        "select",
+        { className: "scout-select", name: "aiReview.length" },
+        REVIEW_AI_LENGTH_OPTIONS.map(
+          (option2) => element("option", { value: option2.id, text: option2.label })
+        )
+      );
+      this.aiReviewSuggestionCount = element(
+        "select",
+        { className: "scout-select", name: "aiReview.suggestionCount" },
+        [2, 3, 4, 5].map(
+          (count) => element("option", { value: String(count), text: `${count} 条` })
+        )
+      );
+      this.aiReviewIncludeLexicon = element("input", {
+        type: "checkbox",
+        name: "aiReview.includeLexicon",
+        checked: settings.aiReview.includeLexicon
+      });
+      this.aiReviewIncludePageComments = element("input", {
+        type: "checkbox",
+        name: "aiReview.includePageComments",
+        checked: settings.aiReview.includePageComments,
+        on: { change: () => this.syncSettingsDisabledState() }
+      });
+      this.aiReviewIncludePageText = element("input", {
+        type: "checkbox",
+        name: "aiReview.includePageText",
+        checked: settings.aiReview.includePageText,
+        on: { change: () => this.syncSettingsDisabledState() }
+      });
+      this.aiReviewMaxPageContextChars = element("input", {
+        type: "number",
+        name: "aiReview.maxPageContextChars",
+        min: String(MIN_AI_REVIEW_PAGE_CONTEXT_CHARS),
+        max: String(MAX_AI_REVIEW_PAGE_CONTEXT_CHARS),
+        step: "100",
+        value: String(settings.aiReview.maxPageContextChars)
+      });
+      this.aiReviewAvoidSpoilers = element("input", {
+        type: "checkbox",
+        name: "aiReview.avoidSpoilers",
+        checked: settings.aiReview.avoidSpoilers
+      });
+      this.aiReviewExtraInstruction = element("textarea", {
+        className: "scout-textarea",
+        name: "aiReview.extraInstruction",
+        attrs: {
+          rows: "2",
+          maxlength: "400",
+          placeholder: "例如：优先聊演出和节奏，不要堆砌感叹号"
+        }
+      });
+      this.aiReviewSystemPrompt = element("textarea", {
+        className: "scout-textarea",
+        name: "aiReview.systemPrompt",
+        attrs: {
+          rows: "3",
+          maxlength: "1600",
+          placeholder: "留空使用默认系统提示词（默认强调简短自然、不写套话）"
+        }
+      });
+      this.aiReviewSuggestTemplate = element("textarea", {
+        className: "scout-textarea",
+        name: "aiReview.suggestTemplate",
+        attrs: {
+          rows: "4",
+          maxlength: "2400",
+          placeholder: "留空使用默认参考评价模板（默认短句精简、宁短勿长）"
+        }
+      });
+      this.aiReviewPolishTemplate = element("textarea", {
+        className: "scout-textarea",
+        name: "aiReview.polishTemplate",
+        attrs: {
+          rows: "4",
+          maxlength: "2400",
+          placeholder: "留空使用默认润色模板（默认贴近原意、不主动拉长）"
+        }
+      });
+      this.aiReviewResetButton = button(
+        "恢复默认评价设置",
+        RotateCcw,
+        () => {
+          this.populateAiReviewSettings(DEFAULT_AI_REVIEW_CONFIG);
+          this.syncSettingsDisabledState();
+          this.showToast("已恢复默认 AI 评价设置，点击保存后生效");
+        }
+      );
+      this.aiReviewClearCacheButton = button(
+        "清空评价缓存",
+        Trash2,
+        () => {
+          this.reviewAiService?.clear();
+          this.reviewAiSuggestData = null;
+          this.reviewAiSuggestFromCache = false;
+          this.reviewAiSuggestContextMeta = null;
+          this.reviewAiSuggestKey = null;
+          this.reviewAiSuggestError = "";
+          this.reviewAiAutoTriggeredItemId = null;
+          this.renderReviewAi();
+          this.showToast("已清空本机 AI 评价缓存");
+        }
+      );
       this.githubEnabled = element("input", {
         type: "checkbox",
         name: "github.enabled",
@@ -10506,7 +14342,50 @@ Source: Bilibili follow page in Tampermonkey`,
             this.field("页面上下文上限（字符）", this.maxContextChars),
             element("p", {
               className: "scout-note",
-              text: "密钥仅保存在本机 Tampermonkey 存储中，不会写入当前 Git 仓库。"
+              text: "密钥与模型供 AI 识别与 AI 评价共用，仅保存在本机油猴扩展存储（无扩展接口时回退浏览器 localStorage），不会写入 GitHub 仓库。"
+            })
+          ]),
+          this.aiReviewSection = element("section", { className: "scout-section" }, [
+            element("h3", { className: "scout-section-title" }, [
+              icon(Sparkles),
+              "AI 评价"
+            ]),
+            this.switchRow("启用 AI 评价（短评栏入口）", this.aiReviewEnabled),
+            this.switchRow("识别到未写短评的作品时自动总结与生成", this.aiReviewAutoSummarize),
+            this.switchRow("展开「AI 评价」时自动生成参考评价", this.aiReviewAutoGenerateOnOpen),
+            this.switchRow("附带一句话看点总结", this.aiReviewShowSummary),
+            element("div", { className: "scout-field-grid scout-field-grid-3" }, [
+              this.field("表达风格", this.aiReviewStyle),
+              this.field("默认篇幅", this.aiReviewLength),
+              this.field("候选条数", this.aiReviewSuggestionCount)
+            ]),
+            this.switchRow("附带词盘上下文（简介、角色、声优、标签）", this.aiReviewIncludeLexicon),
+            this.switchRow("附带当前页评论作为语境参考（支持 B 站评论区）", this.aiReviewIncludePageComments),
+            this.switchRow("附带清洗后的页面正文与讨论文本", this.aiReviewIncludePageText),
+            this.field("页面语料上限（字符）", this.aiReviewMaxPageContextChars),
+            element("p", {
+              className: "scout-note",
+              text: `评论与页面文本共用此上限（${MIN_AI_REVIEW_PAGE_CONTEXT_CHARS}–${MAX_AI_REVIEW_PAGE_CONTEXT_CHARS} 字）；同时开启时优先给评论最多 60% 并自动去重，仅在生成或润色时读取当前页。`
+            }),
+            this.switchRow("提醒 AI 避免剧透", this.aiReviewAvoidSpoilers),
+            this.field("补充要求（可选）", this.aiReviewExtraInstruction),
+            element("details", { className: "scout-manga-details" }, [
+              element("summary", { text: "自定义提示词（高级，留空用默认）" }),
+              element("p", {
+                className: "scout-note",
+                text: `可用占位符：${AI_REVIEW_PLACEHOLDERS.join(" ")}。自定义模板会自动附加 JSON 输出格式约束。`
+              }),
+              this.field("系统提示词", this.aiReviewSystemPrompt),
+              this.field("参考评价模板", this.aiReviewSuggestTemplate),
+              this.field("润色草稿模板", this.aiReviewPolishTemplate)
+            ]),
+            element("div", { className: "scout-actions" }, [
+              this.aiReviewResetButton,
+              this.aiReviewClearCacheButton
+            ]),
+            element("p", {
+              className: "scout-note",
+              text: "复用上方 DeepSeek 密钥与模型，即使关闭「启用 AI 识别」也可单独使用；配置与 7 天参考评价缓存均仅保存在本机。"
             })
           ]),
           element("section", { className: "scout-section" }, [
@@ -10689,6 +14568,7 @@ Source: Bilibili follow page in Tampermonkey`,
       this.githubBranch.value = settings.github.branch;
       this.githubToken.value = settings.github.token;
       this.githubLastSyncedAt = settings.github.lastSyncedAt;
+      this.populateAiReviewSettings(settings.aiReview);
       this.populateMangaPromptSettings(settings.mangaPrompt);
       if (!preserveGithubConnection) {
         this.githubConnectionStatus.textContent = this.githubLastSyncedAt ? `上次 GitHub 保存：${formatRecordTime(this.githubLastSyncedAt)}` : "尚未检查仓库连接。";
@@ -10711,12 +14591,29 @@ Source: Bilibili follow page in Tampermonkey`,
       this.updateFrequency.disabled = indexControlsDisabled;
       this.clearIndexButton.disabled = indexControlsDisabled;
       this.customIndexUrl.disabled = indexControlsDisabled || this.indexSource.value !== INDEX_SOURCES.CUSTOM;
-      const aiDisabled = !this.aiEnabled.checked;
-      this.aiAutoFallback.disabled = aiDisabled;
-      this.apiKey.disabled = aiDisabled;
-      this.aiBaseUrl.disabled = aiDisabled;
-      this.aiModel.disabled = aiDisabled;
-      this.maxContextChars.disabled = aiDisabled;
+      const aiRecognitionDisabled = !this.aiEnabled.checked;
+      const aiReviewDisabled = !this.aiReviewEnabled.checked;
+      const deepSeekCredentialsDisabled = aiRecognitionDisabled && aiReviewDisabled;
+      this.aiAutoFallback.disabled = aiRecognitionDisabled;
+      this.apiKey.disabled = deepSeekCredentialsDisabled;
+      this.aiBaseUrl.disabled = deepSeekCredentialsDisabled;
+      this.aiModel.disabled = deepSeekCredentialsDisabled;
+      this.maxContextChars.disabled = aiRecognitionDisabled;
+      this.aiReviewAutoSummarize.disabled = aiReviewDisabled;
+      this.aiReviewAutoGenerateOnOpen.disabled = aiReviewDisabled;
+      this.aiReviewShowSummary.disabled = aiReviewDisabled;
+      this.aiReviewStyle.disabled = aiReviewDisabled;
+      this.aiReviewLength.disabled = aiReviewDisabled;
+      this.aiReviewSuggestionCount.disabled = aiReviewDisabled;
+      this.aiReviewIncludeLexicon.disabled = aiReviewDisabled;
+      this.aiReviewIncludePageComments.disabled = aiReviewDisabled;
+      this.aiReviewIncludePageText.disabled = aiReviewDisabled;
+      this.aiReviewMaxPageContextChars.disabled = aiReviewDisabled || !this.aiReviewIncludePageComments.checked && !this.aiReviewIncludePageText.checked;
+      this.aiReviewAvoidSpoilers.disabled = aiReviewDisabled;
+      this.aiReviewExtraInstruction.disabled = aiReviewDisabled;
+      this.aiReviewSystemPrompt.disabled = aiReviewDisabled;
+      this.aiReviewSuggestTemplate.disabled = aiReviewDisabled;
+      this.aiReviewPolishTemplate.disabled = aiReviewDisabled;
       this.aiButton.disabled = this.busy;
     }
     syncGithubRepositoryLinks() {
@@ -10799,6 +14696,45 @@ Source: Bilibili follow page in Tampermonkey`,
         this.githubSetupSummary.textContent += " · 同步地址不能是公开模板仓库";
       }
     }
+    populateAiReviewSettings(aiReviewSettings = DEFAULT_AI_REVIEW_CONFIG) {
+      const config = normalizeAiReviewConfig(aiReviewSettings);
+      this.aiReviewEnabled.checked = config.enabled;
+      this.aiReviewAutoSummarize.checked = config.autoSummarize;
+      this.aiReviewAutoGenerateOnOpen.checked = config.autoGenerateOnOpen;
+      this.aiReviewShowSummary.checked = config.showSummary;
+      this.aiReviewStyle.value = config.style;
+      this.aiReviewLength.value = config.length;
+      this.aiReviewSuggestionCount.value = String(config.suggestionCount);
+      this.aiReviewIncludeLexicon.checked = config.includeLexicon;
+      this.aiReviewIncludePageComments.checked = config.includePageComments;
+      this.aiReviewIncludePageText.checked = config.includePageText;
+      this.aiReviewMaxPageContextChars.value = String(config.maxPageContextChars);
+      this.aiReviewAvoidSpoilers.checked = config.avoidSpoilers;
+      this.aiReviewExtraInstruction.value = config.extraInstruction;
+      this.aiReviewSystemPrompt.value = config.systemPrompt;
+      this.aiReviewSuggestTemplate.value = config.suggestTemplate;
+      this.aiReviewPolishTemplate.value = config.polishTemplate;
+    }
+    collectAiReviewSettings() {
+      return {
+        enabled: this.aiReviewEnabled.checked,
+        autoSummarize: this.aiReviewAutoSummarize.checked,
+        autoGenerateOnOpen: this.aiReviewAutoGenerateOnOpen.checked,
+        showSummary: this.aiReviewShowSummary.checked,
+        style: this.aiReviewStyle.value,
+        length: this.aiReviewLength.value,
+        suggestionCount: Number(this.aiReviewSuggestionCount.value),
+        includeLexicon: this.aiReviewIncludeLexicon.checked,
+        includePageComments: this.aiReviewIncludePageComments.checked,
+        includePageText: this.aiReviewIncludePageText.checked,
+        maxPageContextChars: Number(this.aiReviewMaxPageContextChars.value),
+        avoidSpoilers: this.aiReviewAvoidSpoilers.checked,
+        extraInstruction: this.aiReviewExtraInstruction.value,
+        systemPrompt: this.aiReviewSystemPrompt.value,
+        suggestTemplate: this.aiReviewSuggestTemplate.value,
+        polishTemplate: this.aiReviewPolishTemplate.value
+      };
+    }
     populateMangaPromptSettings(promptSettings = DEFAULT_MANGA_PROMPT_CONFIG) {
       const config = {
         ...DEFAULT_MANGA_PROMPT_CONFIG,
@@ -10842,31 +14778,7 @@ Source: Bilibili follow page in Tampermonkey`,
         },
         this.settingsStore.get().mangaPrompt
       );
-      let copied = false;
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(prompt);
-          copied = true;
-        } catch {
-          copied = false;
-        }
-      }
-      if (!copied) {
-        try {
-          const textarea = document.createElement("textarea");
-          textarea.value = prompt;
-          textarea.setAttribute("readonly", "");
-          textarea.style.position = "fixed";
-          textarea.style.top = "-9999px";
-          document.body.append(textarea);
-          textarea.focus();
-          textarea.select();
-          copied = document.execCommand("copy");
-          textarea.remove();
-        } catch {
-          copied = false;
-        }
-      }
+      const copied = await this.copyTextToClipboard(prompt);
       if (!copied) {
         this.showToast("复制失败，请检查剪贴板权限", { tone: "error" });
         return;
@@ -10924,6 +14836,7 @@ Source: Bilibili follow page in Tampermonkey`,
           model: this.aiModel.value,
           maxContextChars: Number(this.maxContextChars.value)
         },
+        aiReview: this.collectAiReviewSettings(),
         github: this.collectGithubSettings(),
         mangaPrompt: this.collectMangaPromptSettings()
       });
@@ -10939,9 +14852,22 @@ Source: Bilibili follow page in Tampermonkey`,
       if (this.currentResult?.context?.pageKind === "bilibili-follow" && this.batchSection) {
         this.renderBatchCards();
       }
+      const githubChanged = Boolean(previous?.github?.enabled) !== Boolean(settings?.github?.enabled) || String(previous?.github?.repositoryUrl ?? "").trim() !== String(settings?.github?.repositoryUrl ?? "").trim() || String(previous?.github?.branch ?? "").trim() !== String(settings?.github?.branch ?? "").trim() || String(previous?.github?.token ?? "").trim() !== String(settings?.github?.token ?? "").trim();
+      if (githubChanged) {
+        this.watchingOverviewRecords = [];
+        this.watchingOverviewPage = 0;
+        this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+        this.watchingOverviewRequestId += 1;
+        if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden && !this.currentResult) {
+          this.prepareInitialPanelView();
+        } else {
+          this.syncWatchingBackButton();
+        }
+      }
       if (options.reloadGithub !== false && this.recordItem?.id && this.githubRecordConfig(settings)) {
         this.loadRemoteRecordForCurrentItem();
       }
+      this.syncReviewAiAfterSettingsChange(settings);
       return settings;
     }
     resetSettings() {
@@ -10964,6 +14890,7 @@ Source: Bilibili follow page in Tampermonkey`,
       if (this.currentResult?.context?.pageKind === "bilibili-follow" && this.batchSection) {
         this.renderBatchCards();
       }
+      this.syncReviewAiAfterSettingsChange(settings);
     }
     async runGithubTemplateCheck() {
       if (!this.githubRecords || this.githubTemplateChecking) {
@@ -11105,6 +15032,874 @@ Source: Bilibili follow page in Tampermonkey`,
         this.updateIndexButton.disabled = !this.settingsStore.get().index.enabled || state.status === INDEX_STATES.UPDATING || state.status === INDEX_STATES.CHECKING;
       }
     }
+    async copyTextToClipboard(text) {
+      const value = String(text ?? "");
+      if (!value) {
+        return false;
+      }
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(value);
+          return true;
+        } catch {
+        }
+      }
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = value;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.top = "-9999px";
+        document.body.append(textarea);
+        textarea.focus();
+        textarea.select();
+        const ok = document.execCommand("copy");
+        textarea.remove();
+        return Boolean(ok);
+      } catch {
+        return false;
+      }
+    }
+    getWatchingRepoContext() {
+      try {
+        return resolveWatchingRepoConfig(this.githubRecords?.getConfig?.());
+      } catch {
+        return null;
+      }
+    }
+    watchingShelfRepoKey() {
+      return this.getWatchingRepoContext()?.repoKey ?? "";
+    }
+    readWatchingShelfCache() {
+      const repoKey = this.watchingShelfRepoKey();
+      if (!repoKey) {
+        return null;
+      }
+      const raw = readStorageRaw(WATCHING_SHELF_CACHE_KEY, "");
+      if (!raw) {
+        return null;
+      }
+      try {
+        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+        const entry = parsed?.[repoKey];
+        if (!entry || !Array.isArray(entry.records)) {
+          return null;
+        }
+        const updatedAt = Number(entry.updatedAt) || 0;
+        return {
+          records: normalizeWatchingShelfRecords(entry.records),
+          updatedAt,
+          fresh: Date.now() - updatedAt < WATCHING_SHELF_CACHE_TTL_MS
+        };
+      } catch {
+        return null;
+      }
+    }
+    writeWatchingShelfCache(records) {
+      const repoKey = this.watchingShelfRepoKey();
+      const normalized = normalizeWatchingShelfRecords(records);
+      this.watchingOverviewRecords = normalized;
+      if (!repoKey) {
+        return normalized;
+      }
+      let store = {};
+      try {
+        const raw = readStorageRaw(WATCHING_SHELF_CACHE_KEY, "");
+        const parsed = raw ? typeof raw === "string" ? JSON.parse(raw) : raw : {};
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          store = parsed;
+        }
+      } catch {
+        store = {};
+      }
+      writeStorageRaw(
+        WATCHING_SHELF_CACHE_KEY,
+        JSON.stringify({
+          ...store,
+          [repoKey]: {
+            records: normalized,
+            updatedAt: Date.now()
+          }
+        })
+      );
+      return normalized;
+    }
+    upsertWatchingShelfRecord(record) {
+      if (!record?.id) {
+        return;
+      }
+      const existing = this.watchingOverviewRecords.length > 0 ? this.watchingOverviewRecords : this.readWatchingShelfCache()?.records ?? [];
+      const filtered = existing.filter(
+        (entry) => String(entry.id) !== String(record.id)
+      );
+      const updated = this.writeWatchingShelfCache([record, ...filtered]);
+      this.syncWatchingBackButton();
+      if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+        this.renderWatchingOverviewList(updated);
+      }
+    }
+    removeWatchingShelfRecord(targetId, item = null) {
+      const existing = this.watchingOverviewRecords.length > 0 ? this.watchingOverviewRecords : this.readWatchingShelfCache()?.records ?? [];
+      const next = existing.filter(
+        (entry) => !watchingRecordMatchesItem(entry, targetId, item)
+      );
+      if (next.length === existing.length) {
+        return;
+      }
+      const updated = this.writeWatchingShelfCache(next);
+      this.syncWatchingBackButton();
+      if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+        if (updated.length > 0) {
+          this.renderWatchingOverviewList(updated);
+        } else {
+          this.watchingOverviewSection.hidden = true;
+          if (!this.restoreCachedRecognition()) {
+            this.resetToIdleView();
+          }
+        }
+      }
+    }
+    syncWatchingBackButton() {
+      if (!this.watchingBackButton) {
+        return;
+      }
+      this.watchingBackButton.hidden = !(this.watchingOverviewRecords.length > 0 && Boolean(this.currentResult) && this.watchingOverviewSection?.hidden !== false);
+    }
+    isArchivedDraft(draft) {
+      if (!draft) {
+        return false;
+      }
+      const itemId = String(draft?.selectedResult?.item?.id ?? draft?.item?.id ?? "").trim();
+      const stored = itemId ? this.personalRecordStore?.get?.(itemId) : null;
+      return isDraftAlreadyArchived(draft, stored);
+    }
+    isPendingDraft(draft) {
+      if (!draft) {
+        return false;
+      }
+      const itemId = String(draft?.selectedResult?.item?.id ?? draft?.item?.id ?? "").trim();
+      const stored = itemId ? this.personalRecordStore?.get?.(itemId) : null;
+      return isInitialOpenDraft(draft, stored);
+    }
+    hasCurrentPendingDraft() {
+      if (!this.recordItem?.id) {
+        return false;
+      }
+      if (this.recordDirty) {
+        return true;
+      }
+      const stored = this.personalRecordStore?.get?.(this.recordItem.id) ?? null;
+      const currentSnapshot = {
+        rating: this.recordRating,
+        review: this.reviewInput?.value ?? "",
+        mode: this.recordMode,
+        watchedEpisode: this.recordWatchedEpisode,
+        remoteSource: this.recordRemoteSource,
+        syncedFromRemote: stored?.syncedFromRemote === true
+      };
+      return isInitialOpenDraft(currentSnapshot, stored);
+    }
+    findEligibleCachedDraft({ requirePendingContent = false } = {}) {
+      const currentPageDraft = this.recognitionCache?.get(location.href);
+      if (currentPageDraft) {
+        if (this.isArchivedDraft(currentPageDraft)) {
+          this.recognitionCache?.clear(location.href);
+          const itemId = currentPageDraft?.selectedResult?.item?.id ?? currentPageDraft?.item?.id;
+          if (itemId) {
+            this.recognitionCache?.clearItem(itemId);
+          }
+        } else if (!requirePendingContent || this.isPendingDraft(currentPageDraft)) {
+          return { draft: currentPageDraft, pageUrl: null, crossPage: false };
+        }
+      }
+      const staleIds = [];
+      const latestOther = this.recognitionCache?.getLatest({
+        excludePageUrl: location.href,
+        predicate: (entry) => {
+          if (this.isArchivedDraft(entry)) {
+            const id = entry?.selectedResult?.item?.id ?? entry?.item?.id;
+            if (id) {
+              staleIds.push(id);
+            }
+            return false;
+          }
+          return !requirePendingContent || this.isPendingDraft(entry);
+        }
+      }) ?? null;
+      for (const id of staleIds) {
+        this.recognitionCache?.clearItem(id);
+      }
+      if (!latestOther) {
+        return null;
+      }
+      return {
+        draft: latestOther.draft,
+        pageUrl: latestOther.pageUrl,
+        crossPage: true
+      };
+    }
+    resetToIdleView() {
+      this.currentResult = null;
+      this.selectedResult = null;
+      this.recordItem = null;
+      this.recordRemoteRecord = null;
+      this.recordRemoteSource = null;
+      this.recordDirty = false;
+      this.recognitionDraftPageUrl = null;
+      this.recognitionDraftCrossPage = false;
+      this.autoRestoredDraft = false;
+      this.episodePickerOpen = false;
+      this.resetReviewLexicon({ close: true });
+      this.resetReviewAi({ close: true });
+      this.setSelectedCover(null);
+      this.resultBadge.textContent = "等待识别";
+      this.resultBadge.dataset.tone = "none";
+      this.resultTitle.textContent = "尚未识别";
+      this.resultSubtitle.textContent = "点击入口或“识别当前页”读取当前页面。";
+      this.evidenceStrip.textContent = "";
+      this.siteLink.hidden = true;
+      this.bangumiLink.hidden = true;
+      this.mangaSourceNote.hidden = true;
+      this.watchingOverviewSection.hidden = true;
+      this.resultListSection.hidden = true;
+      this.titleCandidateSection.hidden = true;
+      this.manualSearchSection.hidden = true;
+      this.batchSection.hidden = true;
+      this.recordSection.hidden = true;
+      this.diagnostics.hidden = true;
+      if (this.rescanButtonTextNode) {
+        this.rescanButtonTextNode.textContent = "识别当前页";
+      }
+      this.syncWatchingBackButton();
+    }
+    setWatchingOverviewPage(nextPage) {
+      const clamped = Math.max(0, Math.trunc(Number(nextPage) || 0));
+      if (clamped === this.watchingOverviewPage) {
+        return;
+      }
+      this.watchingOverviewPage = clamped;
+      this.renderWatchingOverviewList(this.watchingOverviewRecords);
+      this.watchingOverviewSection?.scrollIntoView?.({
+        block: "nearest",
+        behavior: "smooth"
+      });
+    }
+    renderWatchingOverviewPager(pageModel) {
+      if (!this.watchingOverviewPager) {
+        return;
+      }
+      this.watchingOverviewPager.hidden = !pageModel.showPagination;
+      if (!pageModel.showPagination) {
+        this.watchingPageNumbers.replaceChildren();
+        return;
+      }
+      this.watchingPagePrevButton.disabled = !pageModel.hasPrev;
+      this.watchingPageNextButton.disabled = !pageModel.hasNext;
+      const fragment = document.createDocumentFragment();
+      for (const token of pageModel.pageTokens) {
+        if (token === "ellipsis") {
+          fragment.append(
+            element("span", {
+              className: "scout-watching-page-ellipsis",
+              text: "…",
+              attrs: { "aria-hidden": "true" }
+            })
+          );
+          continue;
+        }
+        const isCurrent = token === pageModel.currentPage;
+        fragment.append(
+          element("button", {
+            className: `scout-watching-page-num${isCurrent ? " is-active" : ""}`,
+            text: String(token + 1),
+            attrs: {
+              type: "button",
+              "aria-label": `第 ${token + 1} 页`,
+              ...isCurrent ? { "aria-current": "page" } : {}
+            },
+            on: {
+              click: () => this.setWatchingOverviewPage(token)
+            }
+          })
+        );
+      }
+      this.watchingPageNumbers.replaceChildren(fragment);
+    }
+    renderWatchingOverviewList(records) {
+      const list = Array.isArray(records) ? records : [];
+      const watchingCount = filterWatchingShelfRecords(
+        list,
+        WATCHING_SHELF_FILTERS.WATCHING
+      ).length;
+      const planCount = filterWatchingShelfRecords(
+        list,
+        WATCHING_SHELF_FILTERS.PLAN
+      ).length;
+      const showFilters = watchingCount > 0 && planCount > 0;
+      if (!showFilters && this.watchingOverviewFilter !== WATCHING_SHELF_FILTERS.ALL) {
+        this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+        this.watchingOverviewPage = 0;
+      }
+      let filtered = showFilters ? filterWatchingShelfRecords(list, this.watchingOverviewFilter) : list;
+      if (filtered.length === 0 && list.length > 0) {
+        this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+        this.watchingOverviewPage = 0;
+        filtered = list;
+      }
+      this.watchingOverviewCount.textContent = String(list.length);
+      this.watchingOverviewHeading.hidden = showFilters;
+      this.watchingFilterBar.hidden = !showFilters;
+      if (showFilters) {
+        const counts = {
+          [WATCHING_SHELF_FILTERS.ALL]: list.length,
+          [WATCHING_SHELF_FILTERS.WATCHING]: watchingCount,
+          [WATCHING_SHELF_FILTERS.PLAN]: planCount
+        };
+        for (const [filterId, entry] of this.watchingFilterButtons.entries()) {
+          const selected = filterId === this.watchingOverviewFilter;
+          entry.button.classList.toggle("is-active", selected);
+          entry.button.setAttribute("aria-selected", String(selected));
+          entry.countEl.textContent = String(counts[filterId] ?? 0);
+        }
+      }
+      const pageModel = buildWatchingShelfPageModel(filtered, {
+        page: this.watchingOverviewPage,
+        pageSize: WATCHING_SHELF_PAGE_SIZE
+      });
+      this.watchingOverviewPage = pageModel.currentPage;
+      if (pageModel.showPagination) {
+        this.watchingOverviewRange.textContent = `${pageModel.start}–${pageModel.end} / ${pageModel.totalItems}`;
+        this.watchingOverviewRange.hidden = false;
+      } else {
+        this.watchingOverviewRange.hidden = true;
+      }
+      const settings = this.settingsStore.get();
+      const canQuickComplete = Boolean(
+        this.githubRecords && typeof this.githubRecords.archiveWatchingRecord === "function" && this.githubRecordConfig(settings) && String(settings.github.token ?? "").trim()
+      );
+      const anyCompleting = this.watchingCompletingIds.size > 0;
+      const fragment = document.createDocumentFragment();
+      for (const record of pageModel.items) {
+        const isPlanToWatch = record.watchedEpisode === 0;
+        const isEmptyEp = record.watchedEpisode === null;
+        const epText = formatWatchedEpisode(record.watchedEpisode);
+        const pill = element(
+          "span",
+          {
+            className: `scout-watching-pill${isPlanToWatch ? " is-plan-to-watch" : isEmptyEp ? " is-empty" : ""}`
+          },
+          [
+            element("span", {
+              className: "scout-watching-pill-dot",
+              attrs: { "aria-hidden": "true" }
+            }),
+            element("span", { text: epText })
+          ]
+        );
+        const metaNodes = [pill];
+        if (record.season?.label) {
+          metaNodes.push(
+            element("span", {
+              className: "scout-watching-meta-text",
+              text: record.season.label
+            })
+          );
+        }
+        if (hasNumericRating(record)) {
+          if (record.season?.label) {
+            metaNodes.push(
+              element("span", {
+                className: "scout-watching-meta-sep",
+                text: "·",
+                attrs: { "aria-hidden": "true" }
+              })
+            );
+          }
+          metaNodes.push(
+            element("span", {
+              className: "scout-watching-rating",
+              text: `★ ${record.rating}`
+            })
+          );
+        }
+        const safeCover = normalizeCoverUrl(record.coverUrl);
+        const fallbackChar = [...record.title][0] || "番";
+        const thumb = element("div", {
+          className: `scout-watching-thumb${isPlanToWatch ? " is-plan-to-watch" : ""}`
+        });
+        const renderFallback = () => {
+          thumb.replaceChildren(
+            element("span", {
+              className: "scout-watching-thumb-fallback",
+              text: fallbackChar
+            })
+          );
+        };
+        if (safeCover) {
+          const img = element("img", {
+            attrs: {
+              src: safeCover,
+              alt: "",
+              loading: "lazy",
+              decoding: "async",
+              referrerpolicy: "no-referrer"
+            },
+            on: { error: renderFallback }
+          });
+          thumb.append(img);
+        } else {
+          renderFallback();
+        }
+        const mainButton = element(
+          "button",
+          {
+            className: "scout-watching-item-main",
+            attrs: {
+              type: "button",
+              title: `点击查看或更新《${record.title}》`
+            },
+            on: {
+              click: () => this.openWatchingShelfRecord(record)
+            }
+          },
+          [
+            thumb,
+            element("div", { className: "scout-watching-item-copy" }, [
+              element("span", {
+                className: "scout-watching-item-title",
+                text: record.title
+              }),
+              element("div", { className: "scout-watching-item-meta" }, metaNodes)
+            ])
+          ]
+        );
+        const copyButton = element(
+          "button",
+          {
+            className: "scout-watching-copy-btn",
+            attrs: {
+              type: "button",
+              title: `复制番剧名：${record.title}`,
+              "aria-label": `复制番剧名 ${record.title}`
+            },
+            on: {
+              click: (event) => {
+                event.stopPropagation();
+                void this.copyWatchingTitle(record.title, copyButton);
+              }
+            }
+          },
+          [icon(Copy)]
+        );
+        const isCompleting = this.watchingCompletingIds.has(record.id);
+        const completeButton = canQuickComplete ? element(
+          "button",
+          {
+            className: `scout-watching-complete-btn${isCompleting ? " is-loading" : ""}`,
+            attrs: {
+              type: "button",
+              title: isCompleting ? "正在标记为已看完…" : `直接标记《${record.title}》为已看完（移出正在追并加入已看完）`,
+              "aria-label": `标记 ${record.title} 为已看完`,
+              ...anyCompleting ? { disabled: "" } : {}
+            },
+            on: {
+              click: (event) => {
+                event.stopPropagation();
+                void this.completeWatchingShelfRecord(record);
+              }
+            }
+          },
+          [icon(isCompleting ? LoaderCircle : CircleCheck, isCompleting ? "scout-spin" : "")]
+        ) : null;
+        fragment.append(
+          element(
+            "div",
+            {
+              className: `scout-watching-item${isPlanToWatch ? " is-plan-to-watch" : ""}`,
+              attrs: { role: "listitem" },
+              on: {
+                click: (event) => {
+                  if (event.target?.closest?.("button")) {
+                    return;
+                  }
+                  this.openWatchingShelfRecord(record);
+                }
+              }
+            },
+            [
+              mainButton,
+              element("div", { className: "scout-watching-item-actions" }, [
+                ...completeButton ? [completeButton] : [],
+                copyButton,
+                icon(ChevronRight, "scout-watching-chevron")
+              ])
+            ]
+          )
+        );
+      }
+      this.watchingOverviewList.replaceChildren(fragment);
+      this.renderWatchingOverviewPager(pageModel);
+      const pendingCandidate = this.findEligibleCachedDraft({
+        requirePendingContent: true
+      });
+      if (pendingCandidate?.draft) {
+        const draftItem = pendingCandidate.draft.selectedResult?.item ?? pendingCandidate.draft.item;
+        const draftTitle = itemDisplayTitle2(draftItem) || "未命名作品";
+        this.watchingDraftTitleNode.textContent = draftTitle;
+        this.watchingDraftTitleNode.title = `未提交草稿：《${draftTitle}》`;
+        this.watchingOverviewFooter.hidden = false;
+      } else {
+        this.watchingOverviewFooter.hidden = true;
+      }
+    }
+    async copyWatchingTitle(title, triggerButton) {
+      const copied = await this.copyTextToClipboard(title);
+      if (!copied) {
+        this.showToast("复制失败，请检查剪贴板权限", { tone: "error" });
+        return;
+      }
+      if (triggerButton) {
+        triggerButton.classList.add("is-copied");
+        triggerButton.replaceChildren(icon(Check));
+        const priorTimer = this.watchingCopyTimers.get(triggerButton);
+        if (priorTimer) {
+          clearTimeout(priorTimer);
+        }
+        const timer = setTimeout(() => {
+          triggerButton.classList.remove("is-copied");
+          triggerButton.replaceChildren(icon(Copy));
+        }, 1600);
+        this.watchingCopyTimers.set(triggerButton, timer);
+      }
+      this.showToast(`已复制《${title}》`, { tone: "success", duration: 1800 });
+    }
+    async completeWatchingShelfRecord(record) {
+      if (!record?.id || this.watchingCompletingIds.size > 0 || !this.githubRecords) {
+        return;
+      }
+      const settings = this.settingsStore.get();
+      const writable = this.githubRecordConfig(settings) && Boolean(String(settings.github.token ?? "").trim());
+      if (!writable) {
+        this.showToast("请先在扩展设置中配置 GitHub 仓库与 Token。", {
+          tone: "warning"
+        });
+        return;
+      }
+      const item = watchingRecordToItem(record);
+      const selectedResult = {
+        item,
+        confidence: 1,
+        matchedBy: ["watching-shelf"]
+      };
+      const title = itemDisplayTitle2(item) || record.title || "未命名作品";
+      this.watchingCompletingIds.add(record.id);
+      if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+        this.renderWatchingOverviewList(this.watchingOverviewRecords);
+      }
+      this.showToast(`正在将《${title}》移出正在追并加入已看完…`, {
+        tone: "progress",
+        title: "标记为已看完",
+        duration: 0
+      });
+      try {
+        const remote = await this.githubRecords.archiveWatchingRecord({
+          item,
+          selectedResult,
+          rating: hasNumericRating(record) ? Number(record.rating) : null,
+          review: String(record.review ?? ""),
+          watchingRecordId: record.id,
+          onProgress: (progress) => {
+            const message = String(progress?.message ?? "").trim();
+            const percent = Number(progress?.percent);
+            const percentLabel = Number.isFinite(percent) ? ` · ${percent}%` : "";
+            this.showToast(
+              `${message || `正在同步《${title}》`}${percentLabel}`,
+              {
+                tone: progress?.phase === "retry" ? "warning" : "progress",
+                title: progress?.phase === "retry" ? "正在自动重试" : "标记为已看完",
+                duration: 0
+              }
+            );
+          }
+        });
+        this.watchingCompletingIds.delete(record.id);
+        this.personalRecordStore?.save(
+          item.id,
+          {
+            rating: remote.record?.rating ?? (hasNumericRating(record) ? Number(record.rating) : null),
+            review: remote.record?.review ?? String(record.review ?? ""),
+            mode: WATCH_MODES.ARCHIVED,
+            modeSource: "remote",
+            watchedEpisode: null,
+            remoteSource: WATCH_MODES.ARCHIVED,
+            syncedFromRemote: true,
+            updatedAt: remote.record?.updatedAt
+          },
+          { preserveUpdatedAt: true }
+        );
+        this.recognitionCache?.clearItem(item.id);
+        if (remote.record?.id && remote.record.id !== item.id) {
+          this.recognitionCache?.clearItem(remote.record.id);
+        }
+        const syncedAt = remote.record?.updatedAt || this.settingsStore.get().github.lastSyncedAt;
+        const updatedSettings = this.settingsStore.update({
+          github: {
+            ...this.settingsStore.get().github,
+            lastSyncedAt: syncedAt || (/* @__PURE__ */ new Date()).toISOString()
+          }
+        });
+        this.githubLastSyncedAt = updatedSettings.github.lastSyncedAt;
+        this.removeWatchingShelfRecord(remote.record?.id || record.id, item);
+        if (this.recordItem?.id && watchingRecordMatchesItem(record, this.recordItem.id, this.recordItem)) {
+          this.applyRemoteRecord(remote.record, WATCH_MODES.ARCHIVED);
+        }
+        const commitShort = remote.commit ? `（提交 ${String(remote.commit).slice(0, 7)}）` : "";
+        this.showToast(
+          `《${title}》已标记为已看完，已移出正在追并写入已看完档案${commitShort}。`,
+          {
+            tone: "success",
+            title: "已标记为已看完"
+          }
+        );
+      } catch (error) {
+        this.watchingCompletingIds.delete(record.id);
+        if (error instanceof DuplicateRecordError) {
+          this.openWatchingShelfRecord(record);
+          this.recordMode = WATCH_MODES.ARCHIVED;
+          this.recordModeSource = "manual";
+          this.syncRecordWatchState();
+          this.pendingGithubSave = {
+            item,
+            selectedResult,
+            aiResult: null,
+            rating: hasNumericRating(record) ? Number(record.rating) : null,
+            review: String(record.review ?? ""),
+            mode: WATCH_MODES.ARCHIVED,
+            watchedEpisode: null,
+            archiveFromWatching: true,
+            watchingRecordId: error.watchingRecordId || record.id
+          };
+          this.renderDuplicateWarning(error);
+          this.setRecordStatus("发现已有档案记录 · 请选择替换评价或仍然添加", "warning");
+          this.showToast("已看完档案中存在同一番剧，请在下方选择替换评价或仍然添加。", {
+            tone: "warning",
+            title: "需要确认归档方式",
+            duration: 8e3
+          });
+          return;
+        }
+        if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+          this.renderWatchingOverviewList(this.watchingOverviewRecords);
+        }
+        this.showToast(`标记《${title}》为已看完失败：${toErrorMessage(error)}`, {
+          tone: "error",
+          title: "归档失败"
+        });
+      }
+    }
+    openWatchingShelfRecord(record) {
+      const item = watchingRecordToItem(record);
+      const selectedResult = {
+        item,
+        confidence: 1,
+        matchedBy: ["watching-shelf"]
+      };
+      const matchingDraftEntry = this.recognitionCache?.getLatest?.({
+        predicate: (entry) => {
+          if (this.isArchivedDraft(entry)) {
+            return false;
+          }
+          const entryItem = entry?.selectedResult?.item ?? entry?.item;
+          return watchingRecordMatchesItem(record, entryItem?.id, entryItem);
+        }
+      }) ?? null;
+      if (matchingDraftEntry?.pageUrl) {
+        this.recognitionDraftPageUrl = matchingDraftEntry.pageUrl;
+        this.recognitionDraftCrossPage = matchingDraftEntry.pageUrl !== location.href;
+      } else {
+        this.recognitionDraftPageUrl = null;
+        this.recognitionDraftCrossPage = false;
+      }
+      this.pendingWatchingSeed = {
+        ...record,
+        itemId: item.id,
+        draft: matchingDraftEntry?.draft ?? null
+      };
+      this.watchingOverviewSection.hidden = true;
+      this.setResult(
+        {
+          status: "matched",
+          best: selectedResult,
+          results: [selectedResult],
+          titleCandidates: [],
+          context: {},
+          diagnostics: []
+        },
+        {
+          ignoreCachedSelection: true,
+          cachedDraft: null,
+          preserveDraftPageUrl: Boolean(matchingDraftEntry?.pageUrl)
+        }
+      );
+      this.candidateCollapsed = true;
+      this.resultListSection.hidden = true;
+      this.titleCandidateSection.hidden = true;
+      this.manualSearchSection.hidden = true;
+      this.batchSection.hidden = true;
+      this.recordSection.hidden = false;
+      this.syncWatchingBackButton();
+    }
+    showWatchingOverview(records, { loading = false } = {}) {
+      if (this.recordDirty && this.recordItem?.id) {
+        this.persistRecognitionDraft({ silent: true });
+      }
+      this.currentResult = null;
+      this.selectedResult = null;
+      this.recordItem = null;
+      this.recordRemoteRecord = null;
+      this.recordRemoteSource = null;
+      this.recordDirty = false;
+      this.autoRestoredDraft = false;
+      this.recognitionDraftPageUrl = null;
+      this.recognitionDraftCrossPage = false;
+      this.resetReviewLexicon({ close: true });
+      this.resetReviewAi({ close: true });
+      this.setSelectedCover(null);
+      this.resultBadge.textContent = loading ? "正在同步" : "正在追番";
+      this.resultBadge.dataset.tone = loading ? "none" : "watching";
+      this.resultTitle.textContent = "在追清单";
+      this.resultSubtitle.textContent = loading ? "正在同步仓库中的追番列表…" : "点条目更新进度，或直接识别当前页。";
+      this.evidenceStrip.textContent = "";
+      this.siteLink.hidden = true;
+      this.bangumiLink.hidden = true;
+      this.mangaSourceNote.hidden = true;
+      this.resultListSection.hidden = true;
+      this.titleCandidateSection.hidden = true;
+      this.manualSearchSection.hidden = true;
+      this.batchSection.hidden = true;
+      this.recordSection.hidden = true;
+      this.diagnostics.hidden = true;
+      this.watchingOverviewSection.hidden = false;
+      this.watchingOverviewStatus.hidden = !loading;
+      this.watchingOverviewList.hidden = loading;
+      this.watchingRefreshButton.disabled = loading;
+      this.watchingRefreshIcon.classList.toggle("scout-spin", loading);
+      if (!loading) {
+        this.renderWatchingOverviewList(records);
+      } else {
+        this.watchingOverviewHeading.hidden = false;
+        this.watchingFilterBar.hidden = true;
+        this.watchingOverviewCount.textContent = "…";
+        this.watchingOverviewRange.hidden = true;
+        this.watchingOverviewPager.hidden = true;
+        this.watchingOverviewFooter.hidden = true;
+      }
+      if (this.rescanButtonTextNode) {
+        this.rescanButtonTextNode.textContent = "识别当前页";
+      }
+      this.syncWatchingBackButton();
+    }
+    async refreshWatchingOverview({
+      force = false,
+      showFallbackIfEmpty = false,
+      preserveRestoredDraft = false
+    } = {}) {
+      if (!this.githubRecords || typeof this.githubRecords.loadWatching !== "function") {
+        return [];
+      }
+      const repoContext = this.getWatchingRepoContext();
+      if (!repoContext) {
+        return [];
+      }
+      const requestId = ++this.watchingOverviewRequestId;
+      this.watchingOverviewLoading = true;
+      this.watchingRefreshButton.disabled = true;
+      this.watchingRefreshIcon.classList.toggle("scout-spin", true);
+      try {
+        const result = await this.githubRecords.loadWatching(repoContext.config, { force });
+        const normalized = this.writeWatchingShelfCache(result?.records ?? []);
+        if (requestId !== this.watchingOverviewRequestId) {
+          return normalized;
+        }
+        this.syncWatchingBackButton();
+        const keepPendingDraft = preserveRestoredDraft || this.autoRestoredDraft && this.hasCurrentPendingDraft();
+        const canReplaceCurrentView = !this.currentResult || this.autoRestoredDraft && !this.recordDirty && !keepPendingDraft;
+        if (canReplaceCurrentView && !this.busy) {
+          if (normalized.length > 0) {
+            this.showWatchingOverview(normalized);
+          } else if (showFallbackIfEmpty && !this.currentResult) {
+            this.watchingOverviewSection.hidden = true;
+            if (!this.restoreCachedRecognition({ requirePendingContent: true })) {
+              this.resetToIdleView();
+            }
+          }
+        }
+        return normalized;
+      } catch (error) {
+        if (requestId !== this.watchingOverviewRequestId) {
+          return this.watchingOverviewRecords;
+        }
+        if (force) {
+          this.showToast(`刷新在追列表失败：${toErrorMessage(error)}`, {
+            tone: "error"
+          });
+        }
+        if (!this.currentResult && !this.busy && showFallbackIfEmpty) {
+          if (this.watchingOverviewRecords.length > 0) {
+            this.showWatchingOverview(this.watchingOverviewRecords);
+          } else {
+            this.watchingOverviewSection.hidden = true;
+            if (!this.restoreCachedRecognition()) {
+              this.resetToIdleView();
+            }
+          }
+        }
+        return this.watchingOverviewRecords;
+      } finally {
+        if (requestId === this.watchingOverviewRequestId) {
+          this.watchingOverviewLoading = false;
+          this.watchingRefreshButton.disabled = false;
+          this.watchingRefreshIcon.classList.toggle("scout-spin", false);
+        }
+      }
+    }
+    prepareInitialPanelView() {
+      const cached = this.readWatchingShelfCache();
+      const hasRepo = Boolean(this.watchingShelfRepoKey());
+      this.watchingOverviewRecords = cached?.records ?? [];
+      const pendingDraft = this.findEligibleCachedDraft({
+        requirePendingContent: true
+      });
+      if (pendingDraft) {
+        const pendingItemId = pendingDraft.draft?.selectedResult?.item?.id ?? pendingDraft.draft?.item?.id ?? null;
+        const alreadyShowingSameDraft = this.autoRestoredDraft && Boolean(this.currentResult) && this.watchingOverviewSection?.hidden !== false && Boolean(pendingItemId) && this.recordItem?.id === pendingItemId;
+        if (alreadyShowingSameDraft || this.restoreCachedRecognition({ candidate: pendingDraft })) {
+          this.syncWatchingBackButton();
+          if (hasRepo && (!cached || !cached.fresh)) {
+            void this.refreshWatchingOverview({
+              force: false,
+              showFallbackIfEmpty: false,
+              preserveRestoredDraft: true
+            });
+          }
+          return;
+        }
+      }
+      if (cached && cached.records.length > 0) {
+        this.showWatchingOverview(cached.records);
+        if (!cached.fresh) {
+          void this.refreshWatchingOverview({ force: false, showFallbackIfEmpty: true });
+        }
+        return;
+      }
+      if (hasRepo && (!cached || !cached.fresh)) {
+        this.showWatchingOverview([], { loading: true });
+        void this.refreshWatchingOverview({ force: false, showFallbackIfEmpty: true });
+        return;
+      }
+      this.watchingOverviewSection.hidden = true;
+      this.resetToIdleView();
+    }
     setBusy(busy, message = "正在识别") {
       this.busy = busy;
       this.rescanButton.disabled = busy;
@@ -11115,8 +15910,11 @@ Source: Bilibili follow page in Tampermonkey`,
         this.rescanButtonTextNode.textContent = busy ? "正在识别" : this.currentResult ? "重新识别" : "识别当前页";
       }
       if (busy) {
+        this.watchingOverviewSection.hidden = true;
+        this.autoRestoredDraft = false;
         this.resultBadge.textContent = message;
         this.resultBadge.dataset.tone = "none";
+        this.syncWatchingBackButton();
       }
     }
     setResult(result, options = {}) {
@@ -11124,6 +15922,8 @@ Source: Bilibili follow page in Tampermonkey`,
         this.recognitionDraftPageUrl = null;
         this.recognitionDraftCrossPage = false;
       }
+      this.autoRestoredDraft = Boolean(options.autoRestored);
+      this.watchingOverviewSection.hidden = true;
       this.currentResult = result;
       const cachedDraft = Object.hasOwn(options, "cachedDraft") ? options.cachedDraft : options.ignoreCachedSelection ? null : this.recognitionCache?.get(location.href) ?? null;
       const cachedSelection = cachedDraft?.selectedResult?.item?.id ? cachedDraft.selectedResult : cachedDraft?.item?.id ? {
@@ -11157,9 +15957,6 @@ Source: Bilibili follow page in Tampermonkey`,
       this.batchProgressRenderTimer = null;
       this.batchScanRequestId += 1;
       this.renderRecognitionResult(result);
-      if (this.recordItem?.id) {
-        this.persistRecognitionDraft({ silent: true });
-      }
       if (cachedSelection) {
         this.showToast(
           this.recognitionDraftCrossPage ? "已载入最近未提交草稿" : "已恢复本机尚未同步的识别草稿"
@@ -11168,6 +15965,7 @@ Source: Bilibili follow page in Tampermonkey`,
       if (this.rescanButtonTextNode) {
         this.rescanButtonTextNode.textContent = "重新识别";
       }
+      this.syncWatchingBackButton();
     }
     renderRecognitionResult(result) {
       this.resultListSection.hidden = false;
@@ -11196,11 +15994,14 @@ Source: Bilibili follow page in Tampermonkey`,
         unmatched: "未找到可靠匹配"
       };
       this.resultTitle.textContent = title;
-      this.resultBadge.textContent = selected?.manualSelection ? "已选定候选" : statusLabels[result.status] ?? "识别完成";
-      this.resultBadge.dataset.tone = confidenceTone(confidence);
+      const isFromWatchingShelf = Boolean(
+        selected?.matchedBy?.includes("watching-shelf")
+      );
+      this.resultBadge.textContent = isFromWatchingShelf ? "正在追番" : selected?.manualSelection ? "已选定候选" : statusLabels[result.status] ?? "识别完成";
+      this.resultBadge.dataset.tone = isFromWatchingShelf ? "watching" : confidenceTone(confidence);
       if (item) {
         const displayTitle = itemDisplayTitle2(item);
-        const alternateNames = item.names.filter((name) => name !== displayTitle).slice(0, 3);
+        const alternateNames = (Array.isArray(item.names) ? item.names : []).filter((name) => name !== displayTitle).slice(0, 3);
         const metadata = [
           seasonLabelFromItem(item),
           item.year,
@@ -11631,47 +16432,147 @@ Source: Bilibili follow page in Tampermonkey`,
     }
     seedRecordTotalEpisodes(item) {
       this.episodeLoadRequestId += 1;
+      this.pendingCatchUpToLatest = false;
       const direct = extractItemTotalEpisodes(item);
-      if (direct !== null) {
-        this.recordTotalEpisodes = direct;
-        this.recordTotalEpisodesSource = "index";
-        return;
-      }
+      const hasBangumi = Boolean(String(item?.sites?.bangumi ?? "").trim());
       const peeked = this.episodeCountResolver?.peek?.(item) ?? null;
       if (peeked) {
-        this.recordTotalEpisodes = peeked.totalEpisodes;
-        this.recordTotalEpisodesSource = peeked.source;
+        this.recordTotalEpisodes = peeked.totalEpisodes ?? direct;
+        this.recordTotalEpisodesSource = peeked.source ?? (this.recordTotalEpisodes !== null ? "index" : hasBangumi ? "idle" : "none");
+        this.recordAiredEpisodes = sanitizeWatchedEpisode(peeked.airedEpisodes, null);
+        this.recordEpisodesCompleted = Boolean(peeked.isCompleted);
+        this.recordAiredEpisodesSource = peeked.airedSource ?? (hasBangumi ? "idle" : "none");
         return;
       }
-      this.recordTotalEpisodes = null;
-      this.recordTotalEpisodesSource = item?.sites?.bangumi ? "idle" : "none";
+      this.recordTotalEpisodes = direct;
+      this.recordTotalEpisodesSource = direct !== null ? "index" : hasBangumi ? "idle" : "none";
+      this.recordAiredEpisodes = null;
+      this.recordEpisodesCompleted = false;
+      this.recordAiredEpisodesSource = hasBangumi ? "idle" : "none";
+    }
+    isRecordItemEnded(item = this.recordItem) {
+      if (this.recordEpisodesCompleted || this.recordAiredEpisodesSource === "index-ended") {
+        return true;
+      }
+      const raw = String(item?.end ?? item?.season?.end ?? "").trim();
+      if (!raw) {
+        return false;
+      }
+      const endMs = Date.parse(raw);
+      return Number.isFinite(endMs) && endMs < Date.now();
+    }
+    getLatestEpisodeState() {
+      return resolveLatestWatchableEpisode({
+        airedEpisodes: this.recordAiredEpisodes,
+        totalEpisodes: this.recordTotalEpisodes,
+        isCompleted: this.recordEpisodesCompleted,
+        isEnded: this.isRecordItemEnded()
+      });
+    }
+    applyCatchUpToLatest({ notifyUnavailable = false } = {}) {
+      if (!this.recordItem || this.busy || this.recordSaving || this.recordMode !== WATCH_MODES.WATCHING) {
+        return;
+      }
+      const latest = this.getLatestEpisodeState();
+      if (latest.episode !== null) {
+        if (this.recordWatchedEpisode === latest.episode) {
+          this.syncRecordWatchState({ preserveInput: true });
+          this.syncRecordGithubState();
+          return;
+        }
+        this.selectWatchedEpisode(latest.episode);
+        return;
+      }
+      if (notifyUnavailable) {
+        if (latest.status === "unreleased") {
+          this.showToast("Bangumi 显示该番剧暂未开播。", { tone: "info" });
+        } else {
+          this.showToast("暂未获取到最新已播集数，请点击「选集」手动选择。", {
+            tone: "warning"
+          });
+        }
+      }
+      this.syncRecordWatchState({ preserveInput: true });
+      this.syncRecordGithubState();
+    }
+    catchUpToLatestEpisode() {
+      if (!this.recordItem || this.busy || this.recordSaving || this.recordMode !== WATCH_MODES.WATCHING) {
+        return;
+      }
+      const latest = this.getLatestEpisodeState();
+      if (latest.episode !== null) {
+        this.applyCatchUpToLatest();
+        return;
+      }
+      if (latest.status === "unreleased") {
+        this.showToast("Bangumi 显示该番剧暂未开播。", { tone: "info" });
+        return;
+      }
+      const hasBangumi = Boolean(String(this.recordItem?.sites?.bangumi ?? "").trim());
+      if (hasBangumi && (this.recordAiredEpisodesSource === "idle" || this.recordAiredEpisodesSource === "error")) {
+        this.pendingCatchUpToLatest = true;
+        this.ensureRecordTotalEpisodes(this.recordItem, { force: true });
+        return;
+      }
+      this.applyCatchUpToLatest({ notifyUnavailable: true });
     }
     ensureRecordTotalEpisodes(item, { force = false } = {}) {
       if (!item?.id || !this.episodeCountResolver) {
         return;
       }
-      if (!force && this.recordTotalEpisodesSource !== "idle") {
+      const hasBangumi = Boolean(String(item?.sites?.bangumi ?? "").trim());
+      const needsTotal = this.recordTotalEpisodesSource === "idle";
+      const needsAired = hasBangumi && this.recordAiredEpisodesSource === "idle";
+      if (!force && !needsTotal && !needsAired) {
         return;
       }
       const requestId = ++this.episodeLoadRequestId;
       const itemId = item.id;
-      this.recordTotalEpisodesSource = "loading";
+      if (needsTotal || force && this.recordTotalEpisodes === null) {
+        this.recordTotalEpisodesSource = "loading";
+      }
+      if (hasBangumi && (needsAired || force)) {
+        this.recordAiredEpisodesSource = "loading";
+      }
       this.renderEpisodePicker();
-      Promise.resolve(this.episodeCountResolver(item)).then((result) => {
+      Promise.resolve(this.episodeCountResolver(item, { force })).then((result) => {
         if (requestId !== this.episodeLoadRequestId || this.recordItem?.id !== itemId) {
           return;
         }
-        this.recordTotalEpisodes = result?.totalEpisodes ?? null;
-        this.recordTotalEpisodesSource = result?.source ?? "empty";
+        const resolvedTotal = result?.totalEpisodes ?? this.recordTotalEpisodes ?? null;
+        this.recordTotalEpisodes = resolvedTotal;
+        this.recordTotalEpisodesSource = result?.source ?? (resolvedTotal !== null ? "index" : "empty");
+        this.recordAiredEpisodes = sanitizeWatchedEpisode(result?.airedEpisodes, null);
+        this.recordEpisodesCompleted = Boolean(result?.isCompleted);
+        this.recordAiredEpisodesSource = result?.airedSource ?? (this.recordAiredEpisodes !== null ? "bangumi" : "empty");
         this.episodePickerPage = episodePageForValue(this.recordWatchedEpisode);
+        const shouldCatchUp = this.pendingCatchUpToLatest;
+        this.pendingCatchUpToLatest = false;
+        if (shouldCatchUp) {
+          this.applyCatchUpToLatest({ notifyUnavailable: true });
+          return;
+        }
         this.syncRecordWatchState({ preserveInput: true });
+        this.syncRecordGithubState();
       }).catch(() => {
         if (requestId !== this.episodeLoadRequestId || this.recordItem?.id !== itemId) {
           return;
         }
-        this.recordTotalEpisodes = null;
-        this.recordTotalEpisodesSource = "error";
-        this.renderEpisodePicker();
+        if (this.recordTotalEpisodes === null) {
+          this.recordTotalEpisodesSource = "error";
+        }
+        if (hasBangumi) {
+          this.recordAiredEpisodesSource = "error";
+        }
+        const shouldCatchUp = this.pendingCatchUpToLatest;
+        this.pendingCatchUpToLatest = false;
+        if (shouldCatchUp) {
+          this.showToast("暂未获取到最新已播集数，请点击「选集」手动选择。", {
+            tone: "warning"
+          });
+        }
+        this.syncRecordWatchState({ preserveInput: true });
+        this.syncRecordGithubState();
       });
     }
     toggleEpisodePicker() {
@@ -11682,7 +16583,7 @@ Source: Bilibili follow page in Tampermonkey`,
       if (this.episodePickerOpen) {
         this.episodePickerPage = episodePageForValue(this.recordWatchedEpisode);
         this.ensureRecordTotalEpisodes(this.recordItem, {
-          force: this.recordTotalEpisodesSource === "error"
+          force: this.recordTotalEpisodesSource === "error" || this.recordAiredEpisodesSource === "error"
         });
       }
       this.renderEpisodePicker();
@@ -11713,19 +16614,90 @@ Source: Bilibili follow page in Tampermonkey`,
       this.scheduleRecognitionDraftSave();
     }
     episodeSourceDescription(model) {
-      if (this.recordTotalEpisodesSource === "loading") {
-        return "正在从 Bangumi 获取总集数，当前也可直接翻页点选。";
+      const isLoading = this.recordTotalEpisodesSource === "loading" || this.recordAiredEpisodesSource === "loading";
+      if (isLoading) {
+        return "正在从 Bangumi 获取集数与最新播映进度，当前也可直接翻页点选。";
+      }
+      const pageSuffix = model.showPagination ? `，共 ${model.totalPages} 页` : "";
+      const latest = this.getLatestEpisodeState();
+      const prefix = this.recordTotalEpisodesSource === "index" && this.recordAiredEpisodesSource === "index-ended" ? "索引" : this.recordAiredEpisodesSource === "bangumi" || this.recordTotalEpisodesSource === "bangumi" ? "Bangumi " : this.recordTotalEpisodesSource === "index" ? "索引" : "";
+      if (latest.episode !== null && model.knownTotal) {
+        return latest.status === "completed" && latest.episode >= model.knownTotal ? `${prefix}已完结，共 ${model.knownTotal} 集${pageSuffix}` : `${prefix}已播 ${latest.episode} / 共 ${model.knownTotal} 集${pageSuffix}`;
+      }
+      if (latest.episode !== null) {
+        return `${prefix}已播至第 ${latest.episode} 集，总集数未知，可翻页点选或直接输入。`;
+      }
+      if (latest.status === "unreleased") {
+        return model.knownTotal ? `${prefix}共 ${model.knownTotal} 集，暂未播出正片，可先记为待看。` : "Bangumi 显示暂未播出正片，可先记为待看。";
+      }
+      if (this.recordTotalEpisodesSource === "error" || this.recordAiredEpisodesSource === "error") {
+        return model.knownTotal ? `共 ${model.knownTotal} 集，暂未获取到最新已播集数，可点选或点「追至最新」重试。` : "暂未获取到 Bangumi 播映进度，可翻页点选或直接输入。";
       }
       if (this.recordTotalEpisodesSource === "index" && model.knownTotal) {
-        return `索引共 ${model.knownTotal} 集${model.showPagination ? `，共 ${model.totalPages} 页` : ""}`;
+        return `索引共 ${model.knownTotal} 集${pageSuffix}`;
       }
       if (this.recordTotalEpisodesSource === "bangumi" && model.knownTotal) {
-        return `Bangumi 共 ${model.knownTotal} 集${model.showPagination ? `，共 ${model.totalPages} 页` : ""}`;
-      }
-      if (this.recordTotalEpisodesSource === "error") {
-        return "暂未获取到 Bangumi 总集数，可翻页点选或直接输入。";
+        return `Bangumi 共 ${model.knownTotal} 集${pageSuffix}`;
       }
       return "索引未包含总集数，可翻页点选或直接输入集数。";
+    }
+    syncEpisodeLatestButton(disabled) {
+      if (!this.episodeLatestButton || !this.episodeLatestLabel) {
+        return;
+      }
+      const selected = this.recordWatchedEpisode;
+      const isLoading = this.recordAiredEpisodesSource === "loading";
+      const latest = this.getLatestEpisodeState();
+      const hasBangumi = Boolean(String(this.recordItem?.sites?.bangumi ?? "").trim());
+      const canRetry = hasBangumi && (this.recordAiredEpisodesSource === "error" || this.recordAiredEpisodesSource === "idle");
+      let label = "追至最新";
+      let ariaLabel = "追至最新已播集数";
+      let title = "一键设为最新已播集数";
+      let buttonDisabled = disabled;
+      let isCaughtUp = false;
+      if (isLoading) {
+        label = this.pendingCatchUpToLatest ? "查询中…" : "追至最新";
+        title = "正在从 Bangumi 获取最新已播集数…";
+        ariaLabel = title;
+        buttonDisabled = true;
+      } else if (latest.episode !== null) {
+        const targetText = latest.status === "completed" ? `第 ${latest.episode} 集（已完结）` : `第 ${latest.episode} 集（最新已播）`;
+        if (selected !== null && selected >= latest.episode) {
+          label = "已最新";
+          isCaughtUp = true;
+          buttonDisabled = true;
+          ariaLabel = `已追至最新，${targetText}`;
+          title = `当前已追至${targetText}`;
+        } else {
+          label = "追至最新";
+          ariaLabel = `追至${targetText}`;
+          title = `一键设为${targetText}`;
+        }
+      } else if (latest.status === "unreleased") {
+        label = "暂未开播";
+        buttonDisabled = true;
+        ariaLabel = "Bangumi 显示暂未播出正片集数";
+        title = ariaLabel;
+      } else if (canRetry) {
+        label = "追至最新";
+        ariaLabel = "重新获取并追至最新已播集数";
+        title = this.recordAiredEpisodesSource === "error" ? "上次获取播映进度失败，点击重试并追至最新" : "点击获取 Bangumi 最新已播集数";
+      } else {
+        label = "追至最新";
+        buttonDisabled = true;
+        ariaLabel = "暂未获取到最新已播集数，请手动选集";
+        title = ariaLabel;
+      }
+      const nextIconState = isCaughtUp ? "caught-up" : "latest";
+      if (this.episodeLatestIcon && this.episodeLatestIconState !== nextIconState) {
+        this.episodeLatestIcon.replaceChildren(icon(isCaughtUp ? Check : FastForward));
+        this.episodeLatestIconState = nextIconState;
+      }
+      this.episodeLatestLabel.textContent = label;
+      this.episodeLatestButton.classList.toggle("is-caught-up", isCaughtUp);
+      this.episodeLatestButton.disabled = buttonDisabled;
+      this.episodeLatestButton.setAttribute("aria-label", ariaLabel);
+      this.episodeLatestButton.title = title;
     }
     renderEpisodePicker() {
       if (!this.episodePicker || !this.episodePickerToggleButton) {
@@ -11735,17 +16707,14 @@ Source: Bilibili follow page in Tampermonkey`,
       const isOpen = isWatching && this.episodePickerOpen;
       const disabled = !this.recordItem?.id || !this.personalRecordStore || this.recordSaving;
       const selected = this.recordWatchedEpisode;
-      const isPlanToWatch = selected === 0;
+      const isPlanToWatch = isWatching ? selected === 0 : sanitizeWatchedEpisode(
+        this.recordRemoteRecord?.record?.watchedEpisode ?? selected,
+        null
+      ) === 0;
       this.episodeRow.classList.toggle("is-picker-open", isOpen);
       this.episodeRow.classList.toggle("is-plan-to-watch", isPlanToWatch);
       this.episodeValue.classList.toggle("is-plan-to-watch", isPlanToWatch);
-      if (this.episodeIncLabel) {
-        this.episodeIncLabel.textContent = isPlanToWatch ? "开看第 1 集" : "1 集";
-        this.episodeIncButton.setAttribute(
-          "aria-label",
-          isPlanToWatch ? "开始看第 1 集" : "增加一集"
-        );
-      }
+      this.syncEpisodeLatestButton(disabled);
       this.episodePicker.hidden = !isOpen;
       this.episodePickerToggleButton.setAttribute(
         "aria-expanded",
@@ -11766,6 +16735,7 @@ Source: Bilibili follow page in Tampermonkey`,
       this.episodeClearButton.disabled = disabled;
       this.episodeZeroButton.classList.toggle("is-selected", isPlanToWatch);
       this.episodeZeroButton.disabled = disabled;
+      const latest = this.getLatestEpisodeState();
       const fragment = document.createDocumentFragment();
       for (const ep of model.episodes) {
         const isSelected = selected === ep;
@@ -11773,16 +16743,26 @@ Source: Bilibili follow page in Tampermonkey`,
         const tile = document.createElement("button");
         tile.type = "button";
         tile.className = "scout-episode-tile";
+        const isUnaired = latest.episode !== null && latest.status === "aired" && ep > latest.episode || latest.status === "unreleased";
         if (isSelected) {
           tile.classList.add("is-selected");
         } else if (isWatched) {
           tile.classList.add("is-watched");
         }
+        if (isUnaired) {
+          tile.classList.add("is-unaired");
+          tile.title = "暂未播出";
+        } else if (latest.episode !== null && ep === latest.episode && latest.status === "aired") {
+          tile.title = "最新已播";
+        }
         tile.textContent = String(ep);
         tile.dataset.episode = String(ep);
         tile.disabled = disabled;
         tile.setAttribute("aria-pressed", isSelected ? "true" : "false");
-        tile.setAttribute("aria-label", `第 ${ep} 集`);
+        tile.setAttribute(
+          "aria-label",
+          isUnaired ? `第 ${ep} 集（暂未播出）` : `第 ${ep} 集`
+        );
         tile.addEventListener("click", () => this.selectWatchedEpisode(ep));
         fragment.append(tile);
       }
@@ -11851,17 +16831,6 @@ Source: Bilibili follow page in Tampermonkey`,
       this.syncRecordGithubState();
       this.scheduleRecognitionDraftSave();
     }
-    async quickArchiveWatchingRecord() {
-      if (!this.recordItem?.id || this.busy || this.recordSaving) {
-        return;
-      }
-      this.recordMode = WATCH_MODES.ARCHIVED;
-      this.recordModeSource = "manual";
-      this.clearDuplicateWarning();
-      this.syncRecordWatchState();
-      this.syncRecordGithubState();
-      await this.savePersonalRecord({ forceArchive: true });
-    }
     syncRecordWatchState(options = {}) {
       if (!this.modeArchivedButton || !this.modeWatchingButton) {
         return;
@@ -11896,23 +16865,38 @@ Source: Bilibili follow page in Tampermonkey`,
         this.recordModeHint.textContent = this.recordInferredReason ? `自动判定 · ${this.recordInferredReason}` : "自动判定";
         this.recordModeHint.dataset.tone = "auto";
       }
-      const showBanner = Boolean(this.recordItem?.id && knownWatching);
-      this.watchingBanner.hidden = !showBanner;
-      if (showBanner) {
-        const episode = this.recordRemoteRecord?.record?.watchedEpisode ?? this.recordWatchedEpisode;
-        const sanitizedEpisode = sanitizeWatchedEpisode(episode, null);
-        const isPlanToWatchBanner = sanitizedEpisode === 0;
-        const prefix = this.recordRemoteRecord ? "当前正在追" : "缓存显示正在追";
-        this.watchingBanner.classList.toggle("is-plan-to-watch", isPlanToWatchBanner);
-        this.watchingBannerText.textContent = sanitizedEpisode !== null ? `${prefix} · ${formatWatchedEpisode(sanitizedEpisode)}` : prefix;
+      const showEpisodeRow = Boolean(this.recordItem?.id && (isWatching || knownWatching));
+      const savedWatchingEpisode = sanitizeWatchedEpisode(
+        this.recordRemoteRecord?.record?.watchedEpisode,
+        null
+      );
+      const hasBangumi = Boolean(String(this.recordItem?.sites?.bangumi ?? "").trim());
+      this.episodeRow.hidden = !showEpisodeRow;
+      this.episodeRow.classList.toggle("is-known-watching", Boolean(knownWatching));
+      this.episodeRow.classList.toggle(
+        "is-readonly-summary",
+        Boolean(knownWatching && !isWatching)
+      );
+      this.episodeControls.hidden = !isWatching;
+      if (this.episodeRowLabel) {
+        this.episodeRowLabel.textContent = knownWatching ? this.recordRemoteRecord ? "当前正在追" : "缓存正在追" : "追番进度";
       }
-      this.episodeRow.hidden = !isWatching;
       if (!isWatching) {
         this.episodePickerOpen = false;
-      } else if (this.recordItem?.id && this.recordTotalEpisodesSource === "idle") {
+        this.pendingCatchUpToLatest = false;
+      } else if (this.recordItem?.id && (this.recordTotalEpisodesSource === "idle" || hasBangumi && this.recordAiredEpisodesSource === "idle")) {
         this.ensureRecordTotalEpisodes(this.recordItem);
       }
-      if (!options.preserveInput) {
+      let displayedEpisode = this.recordWatchedEpisode;
+      let inputValid = true;
+      if (!isWatching && knownWatching) {
+        const summaryEpisode = savedWatchingEpisode ?? this.recordWatchedEpisode;
+        this.episodeValue.textContent = formatWatchedEpisodeProgress(
+          summaryEpisode,
+          this.recordTotalEpisodes
+        );
+        this.episodeInput.removeAttribute("aria-invalid");
+      } else if (!options.preserveInput) {
         this.episodeInput.value = this.recordWatchedEpisode === null ? "" : String(this.recordWatchedEpisode);
         this.episodeValue.textContent = formatWatchedEpisodeProgress(
           this.recordWatchedEpisode,
@@ -11922,15 +16906,39 @@ Source: Bilibili follow page in Tampermonkey`,
       } else {
         try {
           const parsed = parseWatchedEpisodeInput(this.episodeInput.value);
+          displayedEpisode = parsed;
           this.episodeValue.textContent = formatWatchedEpisodeProgress(
             parsed,
             this.recordTotalEpisodes
           );
           this.episodeInput.removeAttribute("aria-invalid");
         } catch {
+          inputValid = false;
           this.episodeValue.textContent = `请输入 0-${MAX_WATCHED_EPISODE} 整数`;
           this.episodeInput.setAttribute("aria-invalid", "true");
         }
+      }
+      if (this.episodeSubHint) {
+        const subParts = [];
+        if (isWatching) {
+          const latest = this.getLatestEpisodeState();
+          if (latest.episode !== null) {
+            if (latest.status === "completed") {
+              subParts.push(
+                this.recordAiredEpisodesSource === "index-ended" ? "索引已完结" : "已完结"
+              );
+            } else {
+              subParts.push(`已播第 ${latest.episode} 集`);
+            }
+          } else if (latest.status === "unreleased") {
+            subParts.push("暂未开播");
+          }
+          if (knownWatching && savedWatchingEpisode !== null && inputValid && displayedEpisode !== savedWatchingEpisode) {
+            subParts.push(`原${formatWatchedEpisode(savedWatchingEpisode)}`);
+          }
+        }
+        this.episodeSubHint.textContent = subParts.join(" · ");
+        this.episodeSubHint.hidden = subParts.length === 0;
       }
       this.renderEpisodePicker();
     }
@@ -11977,12 +16985,16 @@ Source: Bilibili follow page in Tampermonkey`,
       this.draftSaveTimer = null;
       this.personalRecordStore?.remove(item.id);
       this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+      this.recognitionCache?.clearItem(item.id);
       this.recognitionDraftPageUrl = null;
       this.recognitionDraftCrossPage = false;
       this.recordRating = null;
       this.recordWatchedEpisode = null;
+      this.pendingCatchUpToLatest = false;
       this.reviewInput.value = "";
+      this.reviewAiUndoValue = null;
       this.renderRecordReview();
+      this.renderReviewAi();
       this.recordDirty = false;
       if (this.recordRemoteRecord) {
         const source = normalizeWatchMode(
@@ -12015,16 +17027,20 @@ Source: Bilibili follow page in Tampermonkey`,
         return;
       }
       this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+      this.recognitionCache?.clearItem(item.id);
       this.recognitionDraftPageUrl = null;
       this.recognitionDraftCrossPage = false;
       this.recordRemoteRecord = null;
       this.recordRemoteSource = null;
       this.recordRating = null;
       this.recordWatchedEpisode = null;
+      this.pendingCatchUpToLatest = false;
       this.episodePickerOpen = false;
       this.episodePickerPage = 0;
       this.reviewInput.value = "";
+      this.reviewAiUndoValue = null;
       this.renderRecordReview();
+      this.renderReviewAi();
       this.recordDirty = false;
       this.recordMode = this.recordInferredMode;
       this.recordModeSource = "auto";
@@ -12046,9 +17062,11 @@ Source: Bilibili follow page in Tampermonkey`,
       this.clearDeleteArchivedConfirm();
       this.setRecordStatus("正在缓存本机草稿", "progress");
       this.syncRecordRating();
+      this.syncReviewAiCachePreview();
       this.scheduleRecognitionDraftSave();
     }
     enterRecordFocusMode() {
+      this.autoRestoredDraft = false;
       if (this.candidateCollapsed || !this.recordItem?.id) {
         return;
       }
@@ -12059,17 +17077,43 @@ Source: Bilibili follow page in Tampermonkey`,
       this.batchSection.hidden = true;
       this.recordSection.hidden = false;
     }
-    enterRecordReviewEdit() {
+    captureReviewSelection() {
+      if (!this.reviewInput || this.reviewInput.hidden) {
+        return;
+      }
+      const start = this.reviewInput.selectionStart;
+      const end = this.reviewInput.selectionEnd;
+      if (Number.isInteger(start) && Number.isInteger(end)) {
+        this.reviewSelectionRange = { start, end };
+      }
+    }
+    enterRecordReviewEdit({ preserveSelection = false, range = null } = {}) {
       if (this.reviewInput.disabled || !this.recordItem) {
         return;
       }
+      const wasHidden = this.reviewInput.hidden;
       this.reviewDisplay.hidden = true;
       this.reviewInput.hidden = false;
-      this.reviewInput.focus();
-      const end = this.reviewInput.value.length;
-      this.reviewInput.setSelectionRange?.(end, end);
+      if (this.shadow?.activeElement !== this.reviewInput) {
+        this.reviewInput.focus({ preventScroll: true });
+      }
+      if (range && Number.isInteger(range.start)) {
+        this.reviewInput.setSelectionRange?.(
+          range.start,
+          Number.isInteger(range.end) ? range.end : range.start
+        );
+      } else if (wasHidden || !preserveSelection) {
+        const end = this.reviewInput.value.length;
+        this.reviewInput.setSelectionRange?.(end, end);
+      }
+      this.captureReviewSelection();
     }
     renderRecordReview() {
+      if ((this.reviewLexiconOpen || this.reviewAiOpen) && this.recordItem && !this.reviewInput.disabled) {
+        this.reviewDisplay.hidden = true;
+        this.reviewInput.hidden = false;
+        return;
+      }
       const text = this.reviewInput.value.trim();
       if (!text) {
         this.reviewDisplay.hidden = true;
@@ -12079,6 +17123,1135 @@ Source: Bilibili follow page in Tampermonkey`,
       this.reviewDisplayText.textContent = text;
       this.reviewInput.hidden = true;
       this.reviewDisplay.hidden = false;
+    }
+    getReviewLexiconContext(item) {
+      if (!item?.id) {
+        return {
+          fallbackSummary: "",
+          bilibiliActorsText: "",
+          bilibiliStaffText: "",
+          extraTitles: []
+        };
+      }
+      const matchesSelected = this.selectedResult?.item?.id === item.id;
+      const matchesCurrent = this.currentResult?.best?.item?.id === item.id;
+      const bilibiliMeta = (matchesSelected ? this.selectedResult?.bilibiliMetadata : null) ?? (matchesCurrent ? this.currentResult?.bilibiliMetadata : null);
+      const fallbackSummary = bilibiliMeta?.summary || (matchesCurrent ? this.currentResult?.context?.summary : "") || "";
+      return {
+        fallbackSummary,
+        bilibiliActorsText: bilibiliMeta?.actors ?? "",
+        bilibiliStaffText: bilibiliMeta?.staff ?? "",
+        extraTitles: Array.isArray(bilibiliMeta?.names) ? bilibiliMeta.names : []
+      };
+    }
+    getReviewLexiconSummary() {
+      const fromData = cleanLexiconSummary(this.reviewLexiconData?.summary);
+      if (fromData) {
+        return fromData;
+      }
+      return cleanLexiconSummary(
+        this.getReviewLexiconContext(this.recordItem).fallbackSummary
+      );
+    }
+    getReviewLexiconCategoryEntries(category) {
+      if (category === "dimensions") {
+        return DEFAULT_REVIEW_DIMENSIONS.map((text) => ({ text }));
+      }
+      const list = this.reviewLexiconData?.[category];
+      return Array.isArray(list) ? list : [];
+    }
+    resetReviewLexicon({ close = false } = {}) {
+      this.reviewLexiconRequestId += 1;
+      this.reviewLexiconLoading = false;
+      this.reviewLexiconError = false;
+      this.reviewLexiconPartial = false;
+      this.reviewLexiconItemId = null;
+      this.reviewLexiconData = null;
+      this.reviewLexiconFilter = "";
+      this.reviewLexiconExpanded.clear();
+      this.reviewSelectionRange = null;
+      if (this.reviewLexiconFilterInput) {
+        this.reviewLexiconFilterInput.value = "";
+      }
+      if (close) {
+        this.reviewLexiconOpen = false;
+      }
+      this.renderReviewLexicon();
+    }
+    toggleReviewLexicon(forceOpen) {
+      if (!this.recordItem && forceOpen !== false) {
+        return;
+      }
+      const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !this.reviewLexiconOpen;
+      this.reviewLexiconOpen = nextOpen;
+      if (nextOpen) {
+        if (this.reviewAiOpen) {
+          this.reviewAiOpen = false;
+          this.renderReviewAi();
+        }
+        if (this.recordItem && !this.reviewInput.disabled) {
+          this.reviewDisplay.hidden = true;
+          this.reviewInput.hidden = false;
+        }
+        const needsLoad = this.recordItem?.id !== this.reviewLexiconItemId || !this.reviewLexiconData && !this.reviewLexiconLoading && this.reviewLexiconError;
+        if (needsLoad) {
+          this.loadReviewLexicon();
+        } else {
+          this.renderReviewLexicon();
+        }
+        return;
+      }
+      this.renderReviewLexicon();
+      if (this.shadow?.activeElement !== this.reviewInput) {
+        this.renderRecordReview();
+      }
+    }
+    async loadReviewLexicon({ force = false } = {}) {
+      const item = this.recordItem;
+      if (!item?.id || !this.reviewLexiconResolver) {
+        this.reviewLexiconLoading = false;
+        this.reviewLexiconItemId = item?.id ?? null;
+        this.reviewLexiconData = null;
+        this.renderReviewLexicon();
+        return;
+      }
+      const requestId = ++this.reviewLexiconRequestId;
+      this.reviewLexiconItemId = item.id;
+      this.reviewLexiconLoading = true;
+      this.reviewLexiconError = false;
+      if (force) {
+        this.reviewLexiconPartial = false;
+      }
+      this.renderReviewLexicon();
+      const context = this.getReviewLexiconContext(item);
+      try {
+        const result = await this.reviewLexiconResolver(item, {
+          ...context,
+          force
+        });
+        if (requestId !== this.reviewLexiconRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        this.reviewLexiconLoading = false;
+        this.reviewLexiconData = result?.info ?? null;
+        this.reviewLexiconPartial = Boolean(result?.partial);
+        this.reviewLexiconError = Boolean(result?.failed);
+        this.renderReviewLexicon();
+      } catch {
+        if (requestId !== this.reviewLexiconRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        this.reviewLexiconLoading = false;
+        this.reviewLexiconPartial = false;
+        this.reviewLexiconError = true;
+        this.renderReviewLexicon();
+      }
+    }
+    flashReviewLexiconChip(chip, className) {
+      const previous = this.reviewLexiconFlashTimers.get(chip);
+      if (previous) {
+        clearTimeout(previous);
+      }
+      chip.classList.remove("is-inserted", "is-copied");
+      chip.classList.add(className);
+      const timer = setTimeout(() => {
+        chip.classList.remove(className);
+        this.reviewLexiconFlashTimers.delete(chip);
+      }, 520);
+      this.reviewLexiconFlashTimers.set(chip, timer);
+    }
+    async handleReviewLexiconChipClick(event, word, chip) {
+      if (event.altKey) {
+        const copied = await this.copyTextToClipboard(word);
+        if (copied) {
+          this.flashReviewLexiconChip(chip, "is-copied");
+          this.showToast(`已复制「${word}」`);
+        } else {
+          this.showToast("复制失败，请稍后重试", { tone: "error" });
+        }
+        return;
+      }
+      if (!this.recordItem || this.reviewInput.disabled) {
+        return;
+      }
+      const isFocused = this.shadow?.activeElement === this.reviewInput;
+      const range = isFocused ? {
+        start: this.reviewInput.selectionStart,
+        end: this.reviewInput.selectionEnd
+      } : this.reviewSelectionRange;
+      const next = insertLexiconTerm(this.reviewInput.value, word, range);
+      this.reviewInput.value = next.value;
+      this.reviewSelectionRange = { start: next.cursor, end: next.cursor };
+      this.enterRecordReviewEdit({ range: this.reviewSelectionRange });
+      this.enterRecordFocusMode();
+      this.recordDirty = true;
+      this.clearDuplicateWarning();
+      this.clearDeleteArchivedConfirm();
+      this.setRecordStatus("正在缓存本机草稿", "progress");
+      this.scheduleRecognitionDraftSave();
+      this.flashReviewLexiconChip(chip, "is-inserted");
+    }
+    async handleCopyReviewSummary(copyButton) {
+      const summary = this.getReviewLexiconSummary();
+      if (!summary) {
+        return;
+      }
+      const copied = await this.copyTextToClipboard(summary);
+      if (!copied) {
+        this.showToast("复制简介失败，请稍后重试", { tone: "error" });
+        return;
+      }
+      this.showToast("已复制作品简介");
+      const previous = this.reviewLexiconFlashTimers.get(copyButton);
+      if (previous) {
+        clearTimeout(previous);
+      }
+      copyButton.classList.add("is-copied");
+      const labelNode = copyButton.querySelector("span");
+      if (labelNode) {
+        labelNode.textContent = "已复制";
+      }
+      const timer = setTimeout(() => {
+        copyButton.classList.remove("is-copied");
+        if (labelNode) {
+          labelNode.textContent = "复制简介";
+        }
+        this.reviewLexiconFlashTimers.delete(copyButton);
+      }, 1200);
+      this.reviewLexiconFlashTimers.set(copyButton, timer);
+    }
+    buildReviewLexiconChip(entry, category) {
+      const chip = element("button", {
+        className: "scout-lexicon-chip",
+        text: entry.text,
+        dataset: { category },
+        attrs: {
+          type: "button",
+          title: formatLexiconEntryTooltip(entry, category)
+        },
+        on: {
+          mousedown: (event) => {
+            this.captureReviewSelection();
+            event.preventDefault();
+          },
+          click: (event) => {
+            this.handleReviewLexiconChipClick(event, entry.text, chip);
+          }
+        }
+      });
+      return chip;
+    }
+    renderReviewLexicon() {
+      if (!this.reviewLexiconPanel || !this.reviewLexiconToggle) {
+        return;
+      }
+      const isOpen = Boolean(this.reviewLexiconOpen && this.recordItem);
+      this.reviewLexiconToggle.classList.toggle("is-open", isOpen);
+      this.reviewLexiconToggle.setAttribute(
+        "aria-expanded",
+        isOpen ? "true" : "false"
+      );
+      this.reviewLexiconPanel.hidden = !isOpen;
+      if (!isOpen) {
+        return;
+      }
+      for (const category2 of LEXICON_CATEGORIES) {
+        const ref = this.reviewLexiconTabButtons.get(category2.id);
+        if (!ref) {
+          continue;
+        }
+        const active = this.reviewLexiconTab === category2.id;
+        ref.button.classList.toggle("is-active", active);
+        ref.button.setAttribute("aria-selected", active ? "true" : "false");
+        if (category2.id === "characters" || category2.id === "actors" || category2.id === "staff" || category2.id === "tags") {
+          const count = this.getReviewLexiconCategoryEntries(category2.id).length;
+          ref.countNode.textContent = count > 0 ? String(count) : "";
+          ref.countNode.hidden = count === 0;
+        } else {
+          ref.countNode.hidden = true;
+        }
+      }
+      const isSummaryTab = this.reviewLexiconTab === "summary";
+      this.reviewLexiconToolbar.hidden = isSummaryTab;
+      this.reviewLexiconHint.hidden = isSummaryTab;
+      this.reviewLexiconRefreshButton.disabled = this.reviewLexiconLoading;
+      this.reviewLexiconRefreshButton.classList.toggle(
+        "is-spinning",
+        this.reviewLexiconLoading
+      );
+      const hasBangumiId = Boolean(this.recordItem?.sites?.bangumi);
+      let statusText = "";
+      let statusTone = "";
+      if (this.reviewLexiconLoading) {
+        statusText = "正在加载角色、声优与制作词条…";
+      } else if (this.reviewLexiconError) {
+        statusText = "Bangumi 词条加载失败，可点右侧刷新重试，常用维度仍可直接使用。";
+        statusTone = "error";
+      } else if (this.reviewLexiconPartial) {
+        statusText = "部分 Bangumi 分类拉取超时，已先展示可用词条，稍后可刷新补全。";
+        statusTone = "warn";
+      } else if (!hasBangumiId) {
+        statusText = "当前条目暂无 Bangumi 映射，仅展示页面简介/演职员与常用维度。";
+      }
+      this.reviewLexiconStatus.textContent = statusText;
+      this.reviewLexiconStatus.dataset.tone = statusTone;
+      this.reviewLexiconStatus.hidden = !statusText;
+      this.reviewLexiconBody.textContent = "";
+      if (isSummaryTab) {
+        const summary = this.getReviewLexiconSummary();
+        if (summary) {
+          this.reviewLexiconBody.append(
+            element("div", {
+              className: "scout-lexicon-summary",
+              text: summary
+            })
+          );
+        } else {
+          this.reviewLexiconBody.append(
+            element("div", {
+              className: "scout-lexicon-empty",
+              text: this.reviewLexiconLoading ? "正在加载作品简介…" : "暂未获取到这部作品的简介。"
+            })
+          );
+        }
+        const copySummaryButton = element(
+          "button",
+          {
+            className: "scout-lexicon-copy-btn",
+            disabled: !summary,
+            attrs: { type: "button" },
+            on: {
+              click: () => this.handleCopyReviewSummary(copySummaryButton)
+            }
+          },
+          [icon(Copy), element("span", { text: "复制简介" })]
+        );
+        const summaryRefresh = iconButton(
+          "刷新词盘数据",
+          RefreshCw,
+          () => this.loadReviewLexicon({ force: true }),
+          "scout-lexicon-refresh"
+        );
+        summaryRefresh.disabled = this.reviewLexiconLoading;
+        summaryRefresh.classList.toggle("is-spinning", this.reviewLexiconLoading);
+        this.reviewLexiconBody.append(
+          element("div", { className: "scout-lexicon-summary-footer" }, [
+            summaryRefresh,
+            copySummaryButton
+          ])
+        );
+        return;
+      }
+      const query = this.reviewLexiconFilter.trim();
+      const chipWrap = element("div", { className: "scout-lexicon-chips" });
+      if (this.reviewLexiconTab === "all") {
+        const orderedCategories = [
+          "characters",
+          "actors",
+          "staff",
+          "tags",
+          "dimensions"
+        ];
+        let totalRendered = 0;
+        for (const category2 of orderedCategories) {
+          const sourceEntries = this.getReviewLexiconCategoryEntries(category2);
+          const filtered = query ? sourceEntries.filter((entry) => matchesLexiconFilter(entry, query)) : sourceEntries.slice(0, ALL_TAB_LIMITS[category2]);
+          for (const entry of filtered) {
+            chipWrap.append(this.buildReviewLexiconChip(entry, category2));
+            totalRendered += 1;
+          }
+        }
+        if (totalRendered === 0) {
+          this.reviewLexiconBody.append(
+            element("div", {
+              className: "scout-lexicon-empty",
+              text: query ? "没有匹配的词条。" : "暂无可展示词条。"
+            })
+          );
+          return;
+        }
+        this.reviewLexiconBody.append(chipWrap);
+        return;
+      }
+      const category = this.reviewLexiconTab;
+      const entries = this.getReviewLexiconCategoryEntries(category).filter(
+        (entry) => matchesLexiconFilter(entry, query)
+      );
+      if (entries.length === 0) {
+        this.reviewLexiconBody.append(
+          element("div", {
+            className: "scout-lexicon-empty",
+            text: this.reviewLexiconLoading && category !== "dimensions" ? "正在加载词条…" : query ? "没有匹配的词条。" : "暂无可展示词条。"
+          })
+        );
+        return;
+      }
+      const isExpanded = Boolean(query) || this.reviewLexiconExpanded.has(category);
+      const visibleEntries = isExpanded ? entries : entries.slice(0, CATEGORY_INITIAL_LIMIT);
+      for (const entry of visibleEntries) {
+        chipWrap.append(this.buildReviewLexiconChip(entry, category));
+      }
+      this.reviewLexiconBody.append(chipWrap);
+      if (!query && entries.length > CATEGORY_INITIAL_LIMIT) {
+        const toggleMore = element("button", {
+          className: "scout-lexicon-more",
+          text: isExpanded ? "收起部分词条" : `展开全部 (${entries.length})`,
+          attrs: { type: "button" },
+          on: {
+            click: () => {
+              if (isExpanded) {
+                this.reviewLexiconExpanded.delete(category);
+              } else {
+                this.reviewLexiconExpanded.add(category);
+              }
+              this.renderReviewLexicon();
+            }
+          }
+        });
+        this.reviewLexiconBody.append(toggleMore);
+      }
+    }
+    getAiReviewConfig(settings = this.settingsStore.get()) {
+      return normalizeAiReviewConfig(settings?.aiReview);
+    }
+    isCurrentPageMatchingRecordItem(item) {
+      if (!item?.id || this.currentResult?.best?.item?.id !== item.id) {
+        return false;
+      }
+      const resultUrl = String(this.currentResult?.context?.url ?? "").split("#")[0];
+      if (!resultUrl || typeof location === "undefined") {
+        return true;
+      }
+      return resultUrl === String(location.href ?? "").split("#")[0];
+    }
+    getCurrentPageContextForItem(item, {
+      captureLivePage = false,
+      includeComments = false,
+      includePageText = false,
+      maxPageContextChars = DEFAULT_AI_REVIEW_CONFIG.maxPageContextChars
+    } = {}) {
+      if (!item?.id || this.currentResult?.best?.item?.id !== item.id) {
+        return { comments: [], pageText: "", matchesPage: false };
+      }
+      const matchesLivePage = this.isCurrentPageMatchingRecordItem(item);
+      const storedComments = Array.isArray(this.currentResult?.context?.comments) ? this.currentResult.context.comments : [];
+      let comments = [];
+      if (includeComments) {
+        const liveComments = captureLivePage && matchesLivePage ? collectLivePageComments({ limit: 40 }) : [];
+        comments = [...liveComments, ...storedComments];
+      }
+      let pageText = "";
+      if (includePageText) {
+        if (captureLivePage && matchesLivePage) {
+          pageText = collectCleanedPageText(maxPageContextChars * 2);
+        }
+        if (!pageText && this.currentResult?.context?.excerpt) {
+          pageText = cleanPageText(
+            this.currentResult.context.excerpt,
+            maxPageContextChars * 2
+          );
+        }
+      }
+      return { comments, pageText, matchesPage: matchesLivePage };
+    }
+    buildCurrentReviewAiSnapshot(item, config, lexiconData = null, options = {}) {
+      const lexiconContext = this.getReviewLexiconContext(item);
+      const activeLexicon = lexiconData ?? (this.reviewLexiconItemId === item?.id ? this.reviewLexiconData : null);
+      const pageContext = this.getCurrentPageContextForItem(item, {
+        captureLivePage: Boolean(options.captureLivePage),
+        includeComments: config.includePageComments,
+        includePageText: config.includePageText,
+        maxPageContextChars: config.maxPageContextChars
+      });
+      return buildReviewAiContextSnapshot(item, {
+        displayTitle: itemDisplayTitle2(item),
+        season: seasonLabelFromItem(item),
+        extraTitles: lexiconContext.extraTitles,
+        mode: this.recordMode,
+        watchedEpisode: this.recordWatchedEpisode,
+        totalEpisodes: this.recordTotalEpisodes,
+        rating: this.recordRating,
+        summary: lexiconContext.fallbackSummary,
+        lexicon: config.includeLexicon ? activeLexicon : null,
+        comments: pageContext.comments,
+        pageText: pageContext.pageText,
+        includePageComments: config.includePageComments,
+        includePageText: config.includePageText,
+        maxPageContextChars: config.maxPageContextChars
+      });
+    }
+    updateAiReviewContextOption(patch) {
+      const current = this.getAiReviewConfig();
+      const updatedSettings = this.settingsStore.update({
+        aiReview: {
+          ...current,
+          ...patch
+        }
+      });
+      const nextConfig = this.getAiReviewConfig(updatedSettings);
+      if (this.aiReviewIncludePageComments) {
+        this.aiReviewIncludePageComments.checked = nextConfig.includePageComments;
+      }
+      if (this.aiReviewIncludePageText) {
+        this.aiReviewIncludePageText.checked = nextConfig.includePageText;
+      }
+      if (this.aiReviewMaxPageContextChars) {
+        this.aiReviewMaxPageContextChars.value = String(nextConfig.maxPageContextChars);
+      }
+      this.syncSettingsDisabledState();
+      this.syncReviewAiCachePreview();
+    }
+    formatReviewAiContextMeta(meta, config, { matchesPage = false, isSuggest = true } = {}) {
+      if (!config.includePageComments && !config.includePageText) {
+        return "未附带页面语料";
+      }
+      if (!meta) {
+        return "";
+      }
+      if (meta.totalChars > 0) {
+        if (meta.commentCount > 0 && meta.pageTextChars > 0) {
+          return `参考 ${meta.commentCount} 条评论 + 页面文本，共 ${meta.totalChars} 字`;
+        }
+        if (meta.commentCount > 0) {
+          return `参考 ${meta.commentCount} 条评论（${meta.totalChars} 字）`;
+        }
+        return `参考页面文本（${meta.totalChars} 字）`;
+      }
+      if (!matchesPage) {
+        return "非当前页记录，未读取页面语料";
+      }
+      if (config.includePageComments) {
+        return isSuggest ? "当前页未抓到可用评论（向下滚加载后点刷新）" : "当前页未抓到可用评论（向下滚加载后重试）";
+      }
+      return "当前页未抓到可用正文";
+    }
+    async resolveLexiconForAiReview(item, config) {
+      if (!config.includeLexicon || !item?.id) {
+        return null;
+      }
+      if (this.reviewLexiconItemId === item.id && this.reviewLexiconData) {
+        return this.reviewLexiconData;
+      }
+      if (!this.reviewLexiconResolver) {
+        return null;
+      }
+      try {
+        const context = this.getReviewLexiconContext(item);
+        const result = await this.reviewLexiconResolver(item, {
+          ...context,
+          force: false
+        });
+        const info = result?.info ?? null;
+        if (info && this.recordItem?.id === item.id && !this.reviewLexiconData) {
+          this.reviewLexiconItemId = item.id;
+          this.reviewLexiconData = info;
+          this.reviewLexiconPartial = Boolean(result?.partial);
+          this.reviewLexiconError = Boolean(result?.failed);
+        }
+        return info;
+      } catch {
+        return null;
+      }
+    }
+    resetReviewAi({ close = false } = {}) {
+      this.reviewAiSuggestRequestId += 1;
+      this.reviewAiPolishRequestId += 1;
+      this.reviewAiItemId = this.recordItem?.id ?? null;
+      this.reviewAiModeTouchedItemId = null;
+      this.reviewAiSuggestLoading = false;
+      this.reviewAiSuggestError = "";
+      this.reviewAiSuggestData = null;
+      this.reviewAiSuggestFromCache = false;
+      this.reviewAiSuggestContextMeta = null;
+      this.reviewAiSuggestKey = null;
+      this.reviewAiAutoTriggeredItemId = null;
+      this.reviewAiPolishLoading = false;
+      this.reviewAiPolishError = "";
+      this.reviewAiPolishData = null;
+      this.reviewAiPolishContextMeta = null;
+      this.reviewAiPolishTweak = "";
+      this.reviewAiUndoValue = null;
+      if (this.reviewAiTweakInput) {
+        this.reviewAiTweakInput.value = "";
+      }
+      if (close) {
+        this.reviewAiOpen = false;
+      }
+      this.renderReviewAi();
+    }
+    syncReviewAiCachePreview() {
+      const item = this.recordItem;
+      const settings = this.settingsStore.get();
+      const config = this.getAiReviewConfig(settings);
+      if (!item?.id || !config.enabled || !this.reviewAiService) {
+        this.renderReviewAi();
+        return;
+      }
+      const snapshot = this.buildCurrentReviewAiSnapshot(item, config);
+      const cached = this.reviewAiService.peekSuggestions(item, settings, snapshot);
+      if (cached.hit) {
+        this.reviewAiItemId = item.id;
+        this.reviewAiSuggestData = cached.data;
+        this.reviewAiSuggestFromCache = true;
+        this.reviewAiSuggestContextMeta = cached.contextMeta ?? null;
+        this.reviewAiSuggestKey = cached.key;
+        this.reviewAiSuggestError = "";
+      } else if (this.reviewAiSuggestKey && cached.key && this.reviewAiSuggestKey !== cached.key && !this.reviewAiSuggestLoading) {
+        this.reviewAiSuggestData = null;
+        this.reviewAiSuggestFromCache = false;
+        this.reviewAiSuggestContextMeta = null;
+        this.reviewAiSuggestKey = null;
+      }
+      this.renderReviewAi();
+    }
+    syncReviewAiAfterSettingsChange(settings = this.settingsStore.get()) {
+      const config = this.getAiReviewConfig(settings);
+      if (!config.enabled && this.reviewAiOpen) {
+        this.reviewAiOpen = false;
+        if (this.shadow?.activeElement !== this.reviewInput) {
+          this.renderRecordReview();
+        }
+      }
+      this.reviewAiAutoTriggeredItemId = null;
+      this.syncReviewAiCachePreview();
+      if (config.enabled) {
+        if (this.reviewAiOpen && this.reviewAiMode === REVIEW_AI_MODES.SUGGEST && config.autoGenerateOnOpen && !this.reviewAiSuggestData && !this.reviewAiSuggestLoading && isAiReviewReady(settings)) {
+          this.loadReviewAiSuggestions({ force: false });
+        } else {
+          this.scheduleAutoSummarizeReview();
+        }
+      }
+    }
+    scheduleAutoSummarizeReview() {
+      const item = this.recordItem;
+      const settings = this.settingsStore.get();
+      const config = this.getAiReviewConfig(settings);
+      if (!item?.id || !config.enabled || !config.autoSummarize || !isAiReviewReady(settings) || this.recordRemoteLoadInFlight || this.recordRemoteSource === WATCH_MODES.ARCHIVED || this.reviewInput.disabled || this.reviewInput.value.trim() || this.reviewAiSuggestLoading || this.reviewAiAutoTriggeredItemId === item.id) {
+        return;
+      }
+      const snapshot = this.buildCurrentReviewAiSnapshot(item, config);
+      const cached = this.reviewAiService?.peekSuggestions(item, settings, snapshot);
+      if (cached?.hit) {
+        this.reviewAiItemId = item.id;
+        this.reviewAiSuggestData = cached.data;
+        this.reviewAiSuggestFromCache = true;
+        this.reviewAiSuggestContextMeta = cached.contextMeta ?? null;
+        this.reviewAiSuggestKey = cached.key;
+        this.reviewAiSuggestError = "";
+        this.reviewAiAutoTriggeredItemId = item.id;
+        this.renderReviewAi();
+        return;
+      }
+      this.reviewAiAutoTriggeredItemId = item.id;
+      this.loadReviewAiSuggestions({ force: false, silent: true });
+    }
+    toggleReviewAi(forceOpen) {
+      const item = this.recordItem;
+      const config = this.getAiReviewConfig();
+      if ((!item || !config.enabled) && forceOpen !== false) {
+        return;
+      }
+      const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !this.reviewAiOpen;
+      this.reviewAiOpen = nextOpen;
+      if (nextOpen) {
+        if (this.reviewLexiconOpen) {
+          this.reviewLexiconOpen = false;
+          this.renderReviewLexicon();
+        }
+        if (item && !this.reviewInput.disabled) {
+          this.reviewDisplay.hidden = true;
+          this.reviewInput.hidden = false;
+        }
+        if (item && this.reviewAiModeTouchedItemId !== item.id) {
+          this.reviewAiMode = this.reviewInput.value.trim() ? REVIEW_AI_MODES.POLISH : REVIEW_AI_MODES.SUGGEST;
+        }
+        this.syncReviewAiCachePreview();
+        const settings = this.settingsStore.get();
+        if (this.reviewAiMode === REVIEW_AI_MODES.SUGGEST && config.autoGenerateOnOpen && isAiReviewReady(settings) && !this.reviewAiSuggestLoading && (!this.reviewAiSuggestData || this.reviewAiItemId !== item.id)) {
+          this.loadReviewAiSuggestions({ force: false });
+        }
+        return;
+      }
+      this.renderReviewAi();
+      if (this.shadow?.activeElement !== this.reviewInput) {
+        this.renderRecordReview();
+      }
+    }
+    setReviewAiMode(mode) {
+      const nextMode = mode === REVIEW_AI_MODES.POLISH ? REVIEW_AI_MODES.POLISH : REVIEW_AI_MODES.SUGGEST;
+      this.reviewAiMode = nextMode;
+      this.reviewAiModeTouchedItemId = this.recordItem?.id ?? null;
+      this.renderReviewAi();
+      const settings = this.settingsStore.get();
+      const config = this.getAiReviewConfig(settings);
+      if (nextMode === REVIEW_AI_MODES.SUGGEST && this.reviewAiOpen && config.autoGenerateOnOpen && isAiReviewReady(settings) && !this.reviewAiSuggestLoading && !this.reviewAiSuggestData && !this.reviewAiSuggestError) {
+        this.loadReviewAiSuggestions({ force: false });
+      }
+    }
+    async loadReviewAiSuggestions({ force = false, silent = false } = {}) {
+      const item = this.recordItem;
+      const settings = this.settingsStore.get();
+      const config = this.getAiReviewConfig(settings);
+      if (!item?.id || !this.reviewAiService || !config.enabled) {
+        return;
+      }
+      if (!hasAiReviewApiKey(settings)) {
+        this.reviewAiSuggestError = "请先在设置中填写 DeepSeek API Key。";
+        this.renderReviewAi();
+        return;
+      }
+      const requestId = ++this.reviewAiSuggestRequestId;
+      this.reviewAiItemId = item.id;
+      this.reviewAiSuggestLoading = true;
+      this.reviewAiSuggestError = "";
+      this.renderReviewAi();
+      try {
+        const lexicon = await this.resolveLexiconForAiReview(item, config);
+        if (requestId !== this.reviewAiSuggestRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        const snapshot = this.buildCurrentReviewAiSnapshot(item, config, lexicon, {
+          captureLivePage: true
+        });
+        const result = await this.reviewAiService.resolveSuggestions(
+          item,
+          settings,
+          snapshot,
+          { force }
+        );
+        if (requestId !== this.reviewAiSuggestRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        this.reviewAiSuggestLoading = false;
+        this.reviewAiSuggestData = result?.data ?? null;
+        this.reviewAiSuggestFromCache = Boolean(result?.fromCache);
+        this.reviewAiSuggestContextMeta = result?.contextMeta ?? summarizeReviewAiContext(snapshot);
+        this.reviewAiSuggestKey = result?.key ?? null;
+        this.reviewAiSuggestError = "";
+        this.renderReviewAi();
+      } catch (error) {
+        if (requestId !== this.reviewAiSuggestRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        this.reviewAiSuggestLoading = false;
+        this.reviewAiSuggestError = toErrorMessage(error);
+        this.renderReviewAi();
+        if (!silent) {
+          this.showToast(`AI 参考评价生成失败：${this.reviewAiSuggestError}`, {
+            tone: "error"
+          });
+        }
+      }
+    }
+    async runReviewAiPolish() {
+      const item = this.recordItem;
+      const settings = this.settingsStore.get();
+      const config = this.getAiReviewConfig(settings);
+      if (!item?.id || !this.reviewAiService || !config.enabled || this.reviewAiPolishLoading) {
+        return;
+      }
+      if (!hasAiReviewApiKey(settings)) {
+        this.reviewAiPolishError = "请先在设置中填写 DeepSeek API Key。";
+        this.renderReviewAi();
+        return;
+      }
+      const draft = this.reviewInput.value.trim();
+      if (!draft) {
+        this.reviewAiPolishError = "先在上方短评框写几句想法，再来润色。";
+        this.renderReviewAi();
+        this.reviewInput.focus({ preventScroll: true });
+        return;
+      }
+      const requestId = ++this.reviewAiPolishRequestId;
+      this.reviewAiItemId = item.id;
+      this.reviewAiPolishLoading = true;
+      this.reviewAiPolishError = "";
+      this.renderReviewAi();
+      try {
+        const lexicon = await this.resolveLexiconForAiReview(item, config);
+        if (requestId !== this.reviewAiPolishRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        const snapshot = this.buildCurrentReviewAiSnapshot(item, config, lexicon, {
+          captureLivePage: true
+        });
+        const data = await this.reviewAiService.polish(settings, snapshot, {
+          draft,
+          tweak: this.reviewAiPolishTweak
+        });
+        if (requestId !== this.reviewAiPolishRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        this.reviewAiPolishLoading = false;
+        this.reviewAiPolishData = data;
+        this.reviewAiPolishContextMeta = summarizeReviewAiContext(snapshot);
+        this.reviewAiPolishError = "";
+        this.renderReviewAi();
+      } catch (error) {
+        if (requestId !== this.reviewAiPolishRequestId || this.recordItem?.id !== item.id) {
+          return;
+        }
+        this.reviewAiPolishLoading = false;
+        this.reviewAiPolishError = toErrorMessage(error);
+        this.renderReviewAi();
+        this.showToast(`AI 润色失败：${this.reviewAiPolishError}`, {
+          tone: "error"
+        });
+      }
+    }
+    applyAiReviewCandidate(text, mode = "replace") {
+      if (!this.recordItem || this.reviewInput.disabled) {
+        return;
+      }
+      const next = applyAiReviewText(this.reviewInput.value, text, mode);
+      if (next.value === next.previousValue) {
+        return;
+      }
+      this.reviewAiUndoValue = next.previousValue;
+      this.reviewInput.value = next.value;
+      this.reviewSelectionRange = { start: next.cursor, end: next.cursor };
+      this.enterRecordReviewEdit({ range: this.reviewSelectionRange });
+      this.enterRecordFocusMode();
+      this.recordDirty = true;
+      this.clearDuplicateWarning();
+      this.clearDeleteArchivedConfirm();
+      this.setRecordStatus("正在缓存本机草稿", "progress");
+      this.scheduleRecognitionDraftSave();
+      this.renderReviewAi();
+    }
+    undoAiReviewApply() {
+      if (this.reviewAiUndoValue === null || !this.recordItem || this.reviewInput.disabled) {
+        return;
+      }
+      const previous = this.reviewAiUndoValue;
+      this.reviewAiUndoValue = null;
+      this.reviewInput.value = previous;
+      this.reviewSelectionRange = { start: previous.length, end: previous.length };
+      this.enterRecordReviewEdit({ range: this.reviewSelectionRange });
+      this.recordDirty = true;
+      this.setRecordStatus("正在缓存本机草稿", "progress");
+      this.scheduleRecognitionDraftSave();
+      this.renderReviewAi();
+      this.showToast("已恢复填入前的短评内容");
+    }
+    async copyAiReviewText(text, copyButton, successMessage = "已复制到剪贴板") {
+      const copied = await this.copyTextToClipboard(text);
+      if (!copied) {
+        this.showToast("复制失败，请稍后重试", { tone: "error" });
+        return;
+      }
+      this.showToast(successMessage);
+      const previous = this.reviewAiCopyTimers.get(copyButton);
+      if (previous) {
+        clearTimeout(previous);
+      }
+      const labelNode = copyButton.querySelector("span");
+      const original = labelNode?.textContent ?? "";
+      if (labelNode) {
+        labelNode.textContent = "已复制";
+      }
+      copyButton.classList.add("is-copied");
+      const timer = setTimeout(() => {
+        if (labelNode) {
+          labelNode.textContent = original || "复制";
+        }
+        copyButton.classList.remove("is-copied");
+        this.reviewAiCopyTimers.delete(copyButton);
+      }, 1e3);
+      this.reviewAiCopyTimers.set(copyButton, timer);
+    }
+    syncReviewAiTweakChips() {
+      const active = this.reviewAiPolishTweak.trim();
+      for (const chip of this.reviewAiTweakChipButtons ?? []) {
+        chip.classList.toggle("is-active", chip.dataset.tweak === active);
+      }
+    }
+    renderReviewAiToggleState() {
+      if (!this.reviewAiToggle) {
+        return;
+      }
+      const config = this.getAiReviewConfig();
+      const visible = config.enabled;
+      this.reviewAiToggle.hidden = !visible;
+      const isOpen = visible && this.reviewAiOpen && Boolean(this.recordItem);
+      this.reviewAiToggle.classList.toggle("is-open", isOpen);
+      this.reviewAiToggle.classList.toggle(
+        "is-loading",
+        this.reviewAiSuggestLoading || this.reviewAiPolishLoading
+      );
+      this.reviewAiToggle.setAttribute("aria-expanded", String(isOpen));
+      if (this.reviewAiToggleDot) {
+        const hasReady = !isOpen && visible && (this.reviewAiSuggestLoading || this.reviewAiItemId === this.recordItem?.id && Boolean(this.reviewAiSuggestData?.suggestions?.length));
+        this.reviewAiToggleDot.hidden = !hasReady;
+        this.reviewAiToggleDot.classList.toggle(
+          "is-loading",
+          this.reviewAiSuggestLoading
+        );
+      }
+    }
+    buildReviewAiCard({ tag, note = "", text, allowAppend = false, primaryLabel = "填入" }) {
+      const copyBtn = element(
+        "button",
+        {
+          className: "scout-ai-review-btn scout-ai-review-btn-ghost",
+          attrs: { type: "button" },
+          on: { click: () => this.copyAiReviewText(text, copyBtn, "已复制短评") }
+        },
+        [icon(Copy), element("span", { text: "复制" })]
+      );
+      const actions = [
+        element("button", {
+          className: "scout-ai-review-btn scout-ai-review-btn-primary",
+          text: primaryLabel,
+          attrs: { type: "button", ...this.reviewInput.disabled ? { disabled: "" } : {} },
+          on: { click: () => this.applyAiReviewCandidate(text, "replace") }
+        })
+      ];
+      if (allowAppend) {
+        actions.push(
+          element("button", {
+            className: "scout-ai-review-btn",
+            text: "追加",
+            attrs: { type: "button", ...this.reviewInput.disabled ? { disabled: "" } : {} },
+            on: { click: () => this.applyAiReviewCandidate(text, "append") }
+          })
+        );
+      }
+      actions.push(copyBtn);
+      const headChildren = [
+        element("span", { className: "scout-ai-review-tag", text: tag })
+      ];
+      if (note) {
+        headChildren.push(
+          element("span", { className: "scout-ai-review-note", text: note })
+        );
+      }
+      return element("div", { className: "scout-ai-review-card" }, [
+        element("div", { className: "scout-ai-review-card-head" }, headChildren),
+        element("p", { className: "scout-ai-review-text", text }),
+        element("div", { className: "scout-ai-review-card-actions" }, actions)
+      ]);
+    }
+    renderReviewAi() {
+      this.renderReviewAiToggleState();
+      if (!this.reviewAiPanel) {
+        return;
+      }
+      const settings = this.settingsStore.get();
+      const config = this.getAiReviewConfig(settings);
+      const isOpen = config.enabled && this.reviewAiOpen && Boolean(this.recordItem);
+      this.reviewAiPanel.hidden = !isOpen;
+      if (!isOpen) {
+        return;
+      }
+      const isSuggest = this.reviewAiMode === REVIEW_AI_MODES.SUGGEST;
+      for (const [modeId, tabButton] of this.reviewAiTabButtons.entries()) {
+        const selected = modeId === this.reviewAiMode;
+        tabButton.classList.toggle("is-active", selected);
+        tabButton.setAttribute("aria-selected", String(selected));
+      }
+      const hasKey = hasAiReviewApiKey(settings);
+      const hasDraft = Boolean(this.reviewInput.value.trim());
+      this.reviewAiRefreshButton.hidden = !isSuggest;
+      this.reviewAiRefreshButton.disabled = this.reviewAiSuggestLoading || !hasKey;
+      this.reviewAiRefreshButton.classList.toggle("is-loading", this.reviewAiSuggestLoading);
+      const matchesPage = this.isCurrentPageMatchingRecordItem(this.recordItem);
+      this.reviewAiContextBar.hidden = !hasKey;
+      if (hasKey) {
+        this.reviewAiQuickCommentsToggle.checked = config.includePageComments;
+        this.reviewAiQuickPageTextToggle.checked = config.includePageText;
+        this.reviewAiQuickLimitButton.textContent = `上限 ${config.maxPageContextChars} 字`;
+        this.reviewAiContextHint.hidden = matchesPage;
+      }
+      this.reviewAiUndoBar.hidden = this.reviewAiUndoValue === null;
+      this.reviewAiPolishControls.hidden = isSuggest || !hasKey;
+      if (!isSuggest) {
+        this.reviewAiPolishRunButton.disabled = this.reviewAiPolishLoading || !hasDraft || !hasKey || this.reviewInput.disabled;
+        this.reviewAiPolishRunButton.classList.toggle("is-loading", this.reviewAiPolishLoading);
+        const runLabel = this.reviewAiPolishRunButton.querySelector("span");
+        if (runLabel) {
+          runLabel.textContent = this.reviewAiPolishLoading ? "润色中…" : "润色";
+        }
+        this.syncReviewAiTweakChips();
+      }
+      this.reviewAiBody.replaceChildren();
+      if (!hasKey) {
+        this.reviewAiBody.append(
+          element("div", { className: "scout-ai-review-empty" }, [
+            element("p", {
+              text: "尚未填写 DeepSeek API Key。配置仅保存在本机浏览器/扩展存储中，不会上传到 GitHub。"
+            }),
+            element(
+              "button",
+              {
+                className: "scout-ai-review-btn scout-ai-review-btn-primary",
+                attrs: { type: "button" },
+                on: { click: () => this.openSettings({ focus: "apiKey" }) }
+              },
+              [icon(KeyRound), element("span", { text: "去填写 API Key" })]
+            )
+          ])
+        );
+        return;
+      }
+      if (isSuggest) {
+        if (this.reviewAiSuggestLoading) {
+          this.reviewAiBody.append(
+            element("div", {
+              className: "scout-ai-review-status",
+              text: "正在结合作品信息生成简短参考评价…"
+            })
+          );
+          return;
+        }
+        if (this.reviewAiSuggestError) {
+          this.reviewAiBody.append(
+            element("div", { className: "scout-ai-review-empty is-error" }, [
+              element("p", { text: this.reviewAiSuggestError }),
+              element("button", {
+                className: "scout-ai-review-btn",
+                text: "重试",
+                attrs: { type: "button" },
+                on: { click: () => this.loadReviewAiSuggestions({ force: true }) }
+              })
+            ])
+          );
+          return;
+        }
+        const data = this.reviewAiItemId === this.recordItem?.id ? this.reviewAiSuggestData : null;
+        if (!data?.suggestions?.length) {
+          this.reviewAiBody.append(
+            element("div", { className: "scout-ai-review-empty" }, [
+              element("p", {
+                text: "根据作品进度、评分与词盘信息，快速生成几条简短参考评价。"
+              }),
+              element(
+                "button",
+                {
+                  className: "scout-ai-review-btn scout-ai-review-btn-primary",
+                  attrs: { type: "button" },
+                  on: { click: () => this.loadReviewAiSuggestions({ force: false }) }
+                },
+                [icon(Sparkles), element("span", { text: "生成参考评价" })]
+              )
+            ])
+          );
+          return;
+        }
+        if (config.showSummary && data.summary) {
+          const copySummaryBtn = element(
+            "button",
+            {
+              className: "scout-ai-review-btn scout-ai-review-btn-ghost",
+              attrs: { type: "button" },
+              on: {
+                click: () => this.copyAiReviewText(data.summary, copySummaryBtn, "已复制一句话看点")
+              }
+            },
+            [icon(Copy), element("span", { text: "复制" })]
+          );
+          this.reviewAiBody.append(
+            element("div", { className: "scout-ai-review-summary" }, [
+              element("div", { className: "scout-ai-review-summary-copy" }, [
+                element("span", { className: "scout-ai-review-summary-label", text: "看点" }),
+                element("span", { text: data.summary })
+              ]),
+              copySummaryBtn
+            ])
+          );
+        }
+        const list = element(
+          "div",
+          { className: "scout-ai-review-list" },
+          data.suggestions.map(
+            (entry) => this.buildReviewAiCard({
+              tag: entry.angle,
+              text: entry.text,
+              allowAppend: hasDraft,
+              primaryLabel: hasDraft ? "替换" : "填入"
+            })
+          )
+        );
+        this.reviewAiBody.append(list);
+        const lengthLabel = REVIEW_AI_LENGTH_OPTIONS.find((item) => item.id === config.length)?.label ?? "";
+        const contextSummary = this.formatReviewAiContextMeta(
+          this.reviewAiSuggestContextMeta,
+          config,
+          { matchesPage, isSuggest: true }
+        );
+        this.reviewAiBody.append(
+          element("div", {
+            className: "scout-ai-review-meta",
+            text: [
+              this.reviewAiSuggestFromCache ? "来自本机 7 天缓存" : "刚刚生成",
+              lengthLabel,
+              contextSummary
+            ].filter(Boolean).join(" · ")
+          })
+        );
+        return;
+      }
+      if (this.reviewAiPolishLoading) {
+        this.reviewAiBody.append(
+          element("div", {
+            className: "scout-ai-review-status",
+            text: "正在忠实原意润色短评…"
+          })
+        );
+        return;
+      }
+      if (this.reviewAiPolishError) {
+        this.reviewAiBody.append(
+          element("div", { className: "scout-ai-review-empty is-error" }, [
+            element("p", { text: this.reviewAiPolishError }),
+            element("button", {
+              className: "scout-ai-review-btn",
+              text: "重试",
+              attrs: { type: "button" },
+              on: { click: () => this.runReviewAiPolish() }
+            })
+          ])
+        );
+        return;
+      }
+      const polishData = this.reviewAiItemId === this.recordItem?.id ? this.reviewAiPolishData : null;
+      if (!polishData?.revisions?.length) {
+        this.reviewAiBody.append(
+          element("div", {
+            className: "scout-ai-review-status",
+            text: hasDraft ? "点击「润色」优化当前短评，可选填微调方向。" : "先在上方短评框写几句想法，或切到「参考评价」挑一条起步。"
+          })
+        );
+        return;
+      }
+      this.reviewAiBody.append(
+        element(
+          "div",
+          { className: "scout-ai-review-list" },
+          polishData.revisions.map(
+            (revision) => this.buildReviewAiCard({
+              tag: revision.label,
+              note: revision.note,
+              text: revision.text,
+              allowAppend: false,
+              primaryLabel: "替换"
+            })
+          )
+        )
+      );
+      const polishContextSummary = this.formatReviewAiContextMeta(
+        this.reviewAiPolishContextMeta,
+        config,
+        { matchesPage, isSuggest: false }
+      );
+      if (polishContextSummary) {
+        this.reviewAiBody.append(
+          element("div", {
+            className: "scout-ai-review-meta",
+            text: polishContextSummary
+          })
+        );
+      }
     }
     openCoverViewer() {
       if (!this.currentCoverUrl) {
@@ -12115,13 +18288,41 @@ Source: Bilibili follow page in Tampermonkey`,
         this.clearDuplicateWarning();
         this.clearDeleteArchivedConfirm();
         this.recordItem = item ?? null;
-        this.recordRemoteRecord = null;
-        this.setRecordRemoteLink(null);
+        const watchingSeed = this.pendingWatchingSeed && item?.id && (this.pendingWatchingSeed.itemId === item.id || watchingRecordMatchesItem(this.pendingWatchingSeed, item.id, item)) ? this.pendingWatchingSeed : null;
+        this.pendingWatchingSeed = null;
+        this.recordRemoteRecord = watchingSeed ? {
+          id: String(watchingSeed.id),
+          record: watchingSeed,
+          path: WATCHING_JSONL_PATH,
+          htmlUrl: "",
+          source: WATCH_MODES.WATCHING
+        } : null;
+        this.setRecordRemoteLink(this.recordRemoteRecord);
         const cachedDraft = item?.id ? this.recognitionCache?.get(this.activeRecognitionDraftPageUrl()) : null;
-        const matchingDraft = cachedDraft?.item?.id === item?.id ? cachedDraft : null;
-        const record = matchingDraft ?? (item?.id ? this.personalRecordStore?.get(item.id) : null);
+        const matchingDraft = watchingSeed?.draft ?? (cachedDraft?.item?.id === item?.id ? cachedDraft : null);
+        const storedRecord = item?.id ? this.personalRecordStore?.get(item.id) : null;
+        const hasUnsyncedStored = Boolean(
+          storedRecord && storedRecord.syncedFromRemote !== true && hasRecordContent(storedRecord)
+        );
+        const record = matchingDraft ? matchingDraft : watchingSeed ? hasUnsyncedStored ? {
+          ...storedRecord,
+          mode: normalizeWatchMode(storedRecord.mode, WATCH_MODES.WATCHING),
+          watchedEpisode: sanitizeWatchedEpisode(storedRecord.watchedEpisode, null) ?? sanitizeWatchedEpisode(watchingSeed.watchedEpisode, null),
+          remoteSource: WATCH_MODES.WATCHING
+        } : {
+          rating: hasNumericRating(watchingSeed) ? Number(watchingSeed.rating) : null,
+          review: String(watchingSeed.review ?? ""),
+          mode: WATCH_MODES.WATCHING,
+          modeSource: "remote",
+          watchedEpisode: sanitizeWatchedEpisode(
+            watchingSeed.watchedEpisode,
+            null
+          ),
+          remoteSource: WATCH_MODES.WATCHING,
+          syncedFromRemote: true
+        } : storedRecord;
         const inferred = this.inferRecordWatchMode(item);
-        this.recordRemoteSource = normalizeWatchMode(record?.remoteSource, null);
+        this.recordRemoteSource = watchingSeed ? WATCH_MODES.WATCHING : normalizeWatchMode(record?.remoteSource, null);
         if (this.recordRemoteSource === WATCH_MODES.ARCHIVED) {
           this.recordMode = WATCH_MODES.ARCHIVED;
           this.recordModeSource = "remote";
@@ -12136,7 +18337,7 @@ Source: Bilibili follow page in Tampermonkey`,
           this.recordModeSource = "auto";
         }
         this.recordWatchedEpisode = sanitizeWatchedEpisode(
-          record?.watchedEpisode,
+          record?.watchedEpisode ?? watchingSeed?.watchedEpisode,
           null
         );
         this.episodePickerOpen = false;
@@ -12145,12 +18346,18 @@ Source: Bilibili follow page in Tampermonkey`,
         this.recordRating = record?.rating ?? null;
         this.recordDirty = false;
         this.reviewInput.value = record?.review ?? "";
+        this.resetReviewLexicon({ close: !item });
+        this.resetReviewAi({ close: !item });
         this.renderRecordReview();
+        if (this.reviewLexiconOpen && item) {
+          this.loadReviewLexicon();
+        }
         this.setRecordStatus(
-          matchingDraft ? this.recognitionDraftCrossPage ? "已载入最近未提交草稿" : "已恢复本机未同步草稿" : hasRecordContent(record) || this.recordRemoteSource === WATCH_MODES.WATCHING ? this.recordRemoteSource === WATCH_MODES.WATCHING ? "已载入缓存的在追记录" : "已载入本地草稿" : "尚未填写",
-          matchingDraft ? "warning" : ""
+          matchingDraft ? watchingSeed ? "已载入在追草稿" : this.recognitionDraftCrossPage ? "已载入最近未提交草稿" : "已恢复本机未同步草稿" : watchingSeed ? hasUnsyncedStored ? "已载入在追草稿" : "正在追 · 已载入追番记录" : hasRecordContent(record) || this.recordRemoteSource === WATCH_MODES.WATCHING ? this.recordRemoteSource === WATCH_MODES.WATCHING ? "已载入缓存的在追记录" : "已载入本地草稿" : "尚未填写",
+          matchingDraft || watchingSeed && hasUnsyncedStored ? "warning" : ""
         );
-        if (item?.id && !matchingDraft) {
+        const skipDraftCache = this.recordRemoteSource === WATCH_MODES.ARCHIVED || this.selectedResult?.matchedBy?.includes("watching-shelf") || Boolean(record?.syncedFromRemote) && !this.recordDirty;
+        if (item?.id && !matchingDraft && !skipDraftCache) {
           this.recognitionCache?.save(
             this.activeRecognitionDraftPageUrl(),
             {
@@ -12182,8 +18389,19 @@ Source: Bilibili follow page in Tampermonkey`,
       this.syncRecordRating();
       this.syncRecordWatchState();
       this.syncRecordGithubState();
-      if (itemChanged && enabled && this.githubRecordConfig(this.settingsStore.get())) {
-        this.loadRemoteRecordForCurrentItem();
+      if (itemChanged && enabled) {
+        if (this.githubRecordConfig(this.settingsStore.get())) {
+          this.loadRemoteRecordForCurrentItem();
+        } else {
+          this.syncReviewAiCachePreview();
+          const settings = this.settingsStore.get();
+          const aiConfig = this.getAiReviewConfig(settings);
+          if (this.reviewAiOpen && this.reviewAiMode === REVIEW_AI_MODES.SUGGEST && aiConfig.autoGenerateOnOpen && !this.reviewAiSuggestData && isAiReviewReady(settings)) {
+            this.loadReviewAiSuggestions({ force: false });
+          } else {
+            this.scheduleAutoSummarizeReview();
+          }
+        }
       }
     }
     setRecordRemoteLink(remoteRecord) {
@@ -12242,7 +18460,19 @@ Source: Bilibili follow page in Tampermonkey`,
         this.saveRecordButtonTextNode.textContent = "同步到 GitHub";
       }
       this.reviewInput.disabled = !enabled || this.recordSaving;
+      if (this.reviewLexiconToggle) {
+        this.reviewLexiconToggle.disabled = !enabled || this.recordSaving || !this.recordItem;
+      }
+      if (this.reviewAiToggle) {
+        this.reviewAiToggle.disabled = !enabled || this.recordSaving || !this.recordItem;
+        this.renderReviewAiToggleState();
+      }
       this.saveRecordButton.disabled = !enabled || this.recordSaving;
+      if (this.markCompletedButton) {
+        const showDirectComplete = Boolean(enabled && knownWatching && isWatching);
+        this.markCompletedButton.hidden = !showDirectComplete;
+        this.markCompletedButton.disabled = !showDirectComplete || this.recordSaving;
+      }
       if (this.clearRecordButton) {
         this.clearRecordButton.disabled = !enabled || this.recordSaving;
       }
@@ -12256,11 +18486,7 @@ Source: Bilibili follow page in Tampermonkey`,
       if (this.episodeInput) {
         this.episodeInput.disabled = !enabled || this.recordSaving;
         this.episodeDecButton.disabled = !enabled || this.recordSaving || this.recordWatchedEpisode !== null && this.recordWatchedEpisode <= 0;
-        this.episodeIncButton.disabled = !enabled || this.recordSaving || this.recordWatchedEpisode !== null && this.recordWatchedEpisode >= MAX_WATCHED_EPISODE;
         this.renderEpisodePicker();
-      }
-      if (this.quickArchiveButton) {
-        this.quickArchiveButton.disabled = !enabled || this.recordSaving || !knownWatching;
       }
       for (const ratingButton of this.ratingButtons) {
         ratingButton.disabled = !enabled || this.recordSaving;
@@ -12291,7 +18517,9 @@ Source: Bilibili follow page in Tampermonkey`,
         this.confirmDeleteButton.disabled = this.recordSaving || !canDeleteArchived;
       }
       this.syncRecordRemoteBar();
-      if (writable && isWatching) {
+      if (writable && knownWatching && isWatching) {
+        this.recordNote.textContent = "在追记录会写入 data/watching.jsonl；看完后可直接点「标记为已看完」，一次提交移出正在追并加入已看完。";
+      } else if (writable && isWatching) {
         this.recordNote.textContent = "在追记录（含评分与追到集数）会写入 data/watching.jsonl，不影响已评分档案。";
       } else if (writable && knownWatching) {
         this.recordNote.textContent = "点击归档会把当前评分与短评写入 data/anime.jsonl，并自动移出正在追列表。";
@@ -12314,13 +18542,38 @@ Source: Bilibili follow page in Tampermonkey`,
       this.recordModeSource = "remote";
       this.recordWatchedEpisode = normalizedSource === WATCH_MODES.WATCHING ? sanitizeWatchedEpisode(record?.watchedEpisode, null) : null;
       this.reviewInput.value = String(record?.review ?? "");
+      this.reviewAiUndoValue = null;
       this.renderRecordReview();
+      this.syncReviewAiCachePreview();
       this.recordDirty = false;
       clearTimeout(this.draftSaveTimer);
       this.draftSaveTimer = null;
-      this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
-      this.recognitionDraftPageUrl = null;
-      this.recognitionDraftCrossPage = false;
+      const keepWatchingDraft = normalizedSource === WATCH_MODES.WATCHING && !this.selectedResult?.matchedBy?.includes("watching-shelf") && Boolean(this.recordItem?.id);
+      if (keepWatchingDraft) {
+        this.recognitionCache?.save(this.activeRecognitionDraftPageUrl(), {
+          item: this.recordItem,
+          selectedResult: this.selectedResult?.item?.id === this.recordItem.id ? this.selectedResult : null,
+          recognitionResult: this.currentResult,
+          rating: this.recordRating,
+          review: this.reviewInput.value,
+          mode: WATCH_MODES.WATCHING,
+          modeSource: "remote",
+          watchedEpisode: this.recordWatchedEpisode,
+          remoteSource: WATCH_MODES.WATCHING,
+          syncedFromRemote: true,
+          updatedAt: record?.updatedAt
+        });
+      } else {
+        this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+        if (this.recordItem?.id) {
+          this.recognitionCache?.clearItem(this.recordItem.id);
+        }
+        if (record?.id && record.id !== this.recordItem?.id) {
+          this.recognitionCache?.clearItem(record.id);
+        }
+        this.recognitionDraftPageUrl = null;
+        this.recognitionDraftCrossPage = false;
+      }
       this.syncRecordRating();
       this.syncRecordWatchState();
       this.personalRecordStore?.save(
@@ -12348,6 +18601,7 @@ Source: Bilibili follow page in Tampermonkey`,
         return;
       }
       const requestId = ++this.recordLoadRequestId;
+      this.recordRemoteLoadInFlight = true;
       const selectedResult = this.selectedResult?.item?.id === item.id ? this.selectedResult : null;
       this.setRecordStatus("本地草稿已载入 · 正在读取 GitHub", "progress");
       try {
@@ -12413,8 +18667,26 @@ Source: Bilibili follow page in Tampermonkey`,
           );
           return;
         }
-        if (!hasRecordContent(local) || recordTimestamp(remote.record) >= recordTimestamp(local)) {
+        const remoteMatchesLocal = matchesRemoteRecordContent(
+          local,
+          remote.record,
+          remoteSource
+        );
+        if (!hasRecordContent(local) || remoteMatchesLocal || recordTimestamp(remote.record) >= recordTimestamp(local)) {
+          const wasAutoRestored = this.autoRestoredDraft;
           this.applyRemoteRecord(remote.record, remoteSource);
+          if (wasAutoRestored && remoteSource === WATCH_MODES.ARCHIVED) {
+            this.resetToIdleView();
+            if (!this.restoreCachedRecognition({ requirePendingContent: true })) {
+              if (this.watchingOverviewRecords.length > 0) {
+                this.showWatchingOverview(this.watchingOverviewRecords);
+              } else {
+                this.restoreCachedRecognition();
+              }
+            }
+            this.showToast("该番剧已在档案库中，已清理旧草稿");
+            return;
+          }
           const updatedAt = formatRecordTime(remote.record?.updatedAt);
           this.setRecordStatus(
             remoteSource === WATCH_MODES.WATCHING ? updatedAt ? `已载入在追记录 · ${updatedAt}` : "已载入在追记录" : updatedAt ? `已从 GitHub 载入 · ${updatedAt}` : "已从 GitHub 载入",
@@ -12445,8 +18717,21 @@ ${toErrorMessage(error)}`,
           }
         );
       } finally {
+        if (requestId === this.recordLoadRequestId) {
+          this.recordRemoteLoadInFlight = false;
+        }
         this.syncRecordWatchState();
         this.syncRecordGithubState();
+        if (requestId === this.recordLoadRequestId && this.recordItem?.id === item.id) {
+          this.syncReviewAiCachePreview();
+          const latestSettings = this.settingsStore.get();
+          const aiConfig = this.getAiReviewConfig(latestSettings);
+          if (this.reviewAiOpen && this.reviewAiMode === REVIEW_AI_MODES.SUGGEST && aiConfig.autoGenerateOnOpen && !this.reviewAiSuggestData && !this.reviewAiSuggestLoading && isAiReviewReady(latestSettings)) {
+            this.loadReviewAiSuggestions({ force: false });
+          } else {
+            this.scheduleAutoSummarizeReview();
+          }
+        }
       }
     }
     async savePersonalRecord(options = {}) {
@@ -12638,27 +18923,35 @@ ${toErrorMessage(error)}`,
         clearTimeout(this.draftSaveTimer);
         this.draftSaveTimer = null;
         this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+        if (saveRequest.item?.id) {
+          this.recognitionCache?.clearItem(saveRequest.item.id);
+        }
         this.recognitionDraftPageUrl = null;
         this.recognitionDraftCrossPage = false;
+        this.autoRestoredDraft = false;
         if (saveRequest.item?.id) {
-          if (isWatchingSave) {
-            this.personalRecordStore?.save(
-              saveRequest.item.id,
-              {
-                rating: remote.record?.rating ?? saveRequest.rating,
-                review: remote.record?.review ?? saveRequest.review,
-                mode: WATCH_MODES.WATCHING,
-                modeSource: "remote",
-                watchedEpisode: this.recordWatchedEpisode,
-                remoteSource: WATCH_MODES.WATCHING,
-                syncedFromRemote: true,
-                updatedAt: remote.record?.updatedAt
-              },
-              { preserveUpdatedAt: true }
-            );
-          } else {
-            this.personalRecordStore?.remove(saveRequest.item.id);
-          }
+          this.personalRecordStore?.save(
+            saveRequest.item.id,
+            {
+              rating: remote.record?.rating ?? saveRequest.rating,
+              review: remote.record?.review ?? saveRequest.review,
+              mode: isWatchingSave ? WATCH_MODES.WATCHING : WATCH_MODES.ARCHIVED,
+              modeSource: "remote",
+              watchedEpisode: isWatchingSave ? this.recordWatchedEpisode : null,
+              remoteSource: isWatchingSave ? WATCH_MODES.WATCHING : WATCH_MODES.ARCHIVED,
+              syncedFromRemote: true,
+              updatedAt: remote.record?.updatedAt
+            },
+            { preserveUpdatedAt: true }
+          );
+        }
+        if (isWatchingSave) {
+          this.upsertWatchingShelfRecord(remote.record);
+        } else {
+          this.removeWatchingShelfRecord(
+            remote.record?.id || saveRequest.item?.id,
+            saveRequest.item
+          );
         }
         const syncedAt = remote.record?.updatedAt || this.settingsStore.get().github.lastSyncedAt;
         const updatedSettings = this.settingsStore.update({
@@ -13559,16 +19852,17 @@ ${detail}${lastProgress ? `
       this.manualSearchSection.hidden = false;
       this.searchInput.focus();
     }
-    restoreCachedRecognition() {
-      const currentPageDraft = this.recognitionCache?.get(location.href);
-      const latestOtherDraft = currentPageDraft ? null : this.recognitionCache?.getLatest({ excludePageUrl: location.href }) ?? null;
-      const draft = currentPageDraft ?? latestOtherDraft?.draft ?? null;
+    restoreCachedRecognition(options = {}) {
+      const candidate = options?.candidate ?? this.findEligibleCachedDraft({
+        requirePendingContent: Boolean(options?.requirePendingContent)
+      });
+      const draft = candidate?.draft ?? null;
       const item = draft?.selectedResult?.item ?? draft?.item;
       if (!draft || !item?.id) {
         return false;
       }
-      this.recognitionDraftPageUrl = currentPageDraft ? null : latestOtherDraft?.pageUrl ?? null;
-      this.recognitionDraftCrossPage = !currentPageDraft && Boolean(latestOtherDraft);
+      this.recognitionDraftPageUrl = candidate.pageUrl;
+      this.recognitionDraftCrossPage = candidate.crossPage;
       const cachedResult = draft.recognitionResult ?? {};
       const selectedResult = draft.selectedResult ?? {
         item,
@@ -13589,7 +19883,8 @@ ${detail}${lastProgress ? `
         },
         {
           cachedDraft: draft,
-          preserveDraftPageUrl: true
+          preserveDraftPageUrl: true,
+          autoRestored: true
         }
       );
       this.candidateCollapsed = true;
@@ -13699,8 +19994,8 @@ ${detail}${lastProgress ? `
     open(options = {}) {
       this.updatePagePresentation();
       this.closeSettings();
-      if (!this.currentResult && options.recognize !== true) {
-        this.restoreCachedRecognition();
+      if (options.recognize !== true && (!this.currentResult || this.autoRestoredDraft && !this.recordDirty && !this.busy)) {
+        this.prepareInitialPanelView();
       }
       this.panel.hidden = false;
       this.launcher.hidden = true;
@@ -13718,18 +20013,52 @@ ${detail}${lastProgress ? `
       }
     }
     close() {
+      if (this.recordDirty && this.recordItem?.id) {
+        clearTimeout(this.draftSaveTimer);
+        this.draftSaveTimer = null;
+        this.persistRecognitionDraft({ silent: true });
+      }
       this.panel.hidden = true;
       this.launcher.hidden = false;
       this.launcher.setAttribute("aria-expanded", "false");
     }
-    openSettings() {
+    focusSettingsTarget(target) {
+      if (target === "apiKey" && this.apiKey) {
+        this.apiKey.scrollIntoView?.({ block: "center", behavior: "instant" });
+        if (!this.apiKey.disabled) {
+          this.apiKey.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (target === "aiReview" && this.aiReviewSection) {
+        this.aiReviewSection.scrollIntoView?.({ block: "start", behavior: "instant" });
+        this.aiReviewEnabled?.focus({ preventScroll: true });
+        return;
+      }
+      if (target === "aiReviewPageContext" && this.aiReviewMaxPageContextChars) {
+        this.aiReviewMaxPageContextChars.scrollIntoView?.({
+          block: "center",
+          behavior: "instant"
+        });
+        if (!this.aiReviewMaxPageContextChars.disabled) {
+          this.aiReviewMaxPageContextChars.focus({ preventScroll: true });
+          this.aiReviewMaxPageContextChars.select?.();
+        } else {
+          this.aiReviewIncludePageComments?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      this.indexEnabled?.focus({ preventScroll: true });
+    }
+    openSettings(options = {}) {
+      const focusTarget = options?.focus ?? null;
       this.updatePagePresentation();
       this.close();
       this.settingsBackdrop.hidden = false;
       this.settingsWindow.hidden = false;
       this.launcher.setAttribute("aria-expanded", "true");
       if (this.settingsView) {
-        this.indexEnabled.focus({ preventScroll: true });
+        this.focusSettingsTarget(focusTarget);
         return;
       }
       this.settingsWindowStatus.textContent = "正在打开设置";
@@ -13737,7 +20066,7 @@ ${detail}${lastProgress ? `
         this.settingsView = this.buildSettingsView();
         this.settingsBody.append(this.settingsView);
         this.settingsWindowStatus.textContent = this.indexState.message;
-        this.indexEnabled.focus({ preventScroll: true });
+        this.focusSettingsTarget(focusTarget);
       });
     }
     closeSettings() {
@@ -14047,6 +20376,8 @@ ${detail}${lastProgress ? `
     const coverResolver = createCoverResolver();
     const episodeCountResolver = createEpisodeCountResolver();
     const mangaSourceResolver = createMangaSourceResolver();
+    const reviewLexiconResolver = createReviewLexiconResolver();
+    const reviewAiService = createReviewAiService();
     const githubRecords = createGithubRecordsService({ settingsStore });
     const initialSettings = settingsStore.get();
     const indexService = new AnimeIndexService({
@@ -14076,6 +20407,8 @@ ${detail}${lastProgress ? `
       coverResolver,
       episodeCountResolver,
       mangaSourceResolver,
+      reviewLexiconResolver,
+      reviewAiService,
       githubRecords,
       siteMode: siteMode2,
       onOpen: () => {

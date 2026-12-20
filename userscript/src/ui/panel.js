@@ -1,5 +1,4 @@
 import {
-  Archive,
   BookOpen,
   Bot,
   Check,
@@ -13,6 +12,7 @@ import {
   Copy,
   Database,
   ExternalLink,
+  FastForward,
   Github,
   GitBranch,
   GitFork,
@@ -22,7 +22,6 @@ import {
   MessageSquareText,
   Minus,
   PanelRightClose,
-  Plus,
   RefreshCw,
   RotateCcw,
   Save,
@@ -45,6 +44,23 @@ import {
   INDEX_SOURCES,
   UPDATE_FREQUENCIES,
 } from "../core/settings.js";
+import {
+  AI_REVIEW_PLACEHOLDERS,
+  DEFAULT_AI_REVIEW_CONFIG,
+  MAX_AI_REVIEW_PAGE_CONTEXT_CHARS,
+  MIN_AI_REVIEW_PAGE_CONTEXT_CHARS,
+  POLISH_QUICK_TWEAKS,
+  REVIEW_AI_LENGTH_OPTIONS,
+  REVIEW_AI_MODES,
+  REVIEW_AI_STYLE_OPTIONS,
+  applyAiReviewText,
+  buildReviewAiContextSnapshot,
+  hasAiReviewApiKey,
+  isAiReviewReady,
+  normalizeAiReviewConfig,
+  summarizeReviewAiContext,
+} from "../core/review-ai.js";
+import { createReviewAiService } from "../core/review-ai-cache.js";
 import { normalizeCoverUrl } from "../core/cover-url.js";
 import { seasonLabelFromItem } from "../core/season.js";
 import {
@@ -54,6 +70,16 @@ import {
   normalizeMangaTitle,
   safeHttpUrl,
 } from "../../../scripts/manga-source-data.mjs";
+import {
+  ALL_TAB_LIMITS,
+  CATEGORY_INITIAL_LIMIT,
+  DEFAULT_REVIEW_DIMENSIONS,
+  LEXICON_CATEGORIES,
+  cleanLexiconSummary,
+  formatLexiconEntryTooltip,
+  insertLexiconTerm,
+  matchesLexiconFilter,
+} from "../../../scripts/review-lexicon-data.mjs";
 import {
   AlreadyArchivedError,
   DuplicateRecordError,
@@ -70,21 +96,121 @@ import {
 import {
   MAX_WATCHED_EPISODE,
   WATCH_MODES,
+  WATCHING_SHELF_FILTERS,
+  WATCHING_SHELF_PAGE_SIZE,
   buildEpisodePageModel,
+  buildWatchingShelfPageModel,
   episodePageForValue,
   extractItemTotalEpisodes,
   formatWatchedEpisode,
+  filterWatchingShelfRecords,
   formatWatchedEpisodeProgress,
   hasNumericRating,
   inferWatchMode,
+  isDraftAlreadyArchived,
+  isInitialOpenDraft,
+  isPendingUnsyncedDraft,
+  matchesRemoteRecordContent,
   normalizeWatchMode,
+  normalizeWatchingShelfRecords,
+  resolveWatchingRepoConfig,
   parseWatchedEpisodeInput,
+  resolveLatestWatchableEpisode,
   sanitizeWatchedEpisode,
 } from "../core/watching.js";
 import { toErrorMessage } from "../core/network.js";
 import { INDEX_STATES } from "../index/index-service.js";
-import { detectPageKind } from "../recognizers/page-context.js";
+import {
+  cleanPageText,
+  collectCleanedPageText,
+  collectLivePageComments,
+  detectPageKind,
+} from "../recognizers/page-context.js";
 import { SITE_MODES } from "../core/site-allowlist.js";
+
+const WATCHING_SHELF_CACHE_KEY = "bangumi-scout.watching-shelf.v1";
+const WATCHING_SHELF_CACHE_TTL_MS = 2 * 60 * 1000;
+
+function readStorageRaw(key, fallback = "") {
+  if (typeof GM_getValue === "function") {
+    return GM_getValue(key, fallback);
+  }
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorageRaw(key, value) {
+  if (typeof GM_setValue === "function") {
+    GM_setValue(key, value);
+    return;
+  }
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Shelf cache stays in memory when browser storage is blocked.
+  }
+}
+
+function watchingRecordToItem(record) {
+  const sites = {};
+  const ext = record?.externalIds ?? {};
+  if (ext.bangumi) {
+    sites.bangumi = String(ext.bangumi);
+  }
+  if (ext.bilibiliSeason) {
+    sites.bilibili = String(ext.bilibiliSeason);
+  }
+  if (ext.bilibiliMedia) {
+    sites.bilibiliMedia = String(ext.bilibiliMedia);
+  }
+  if (ext.anilist) {
+    sites.anilist = String(ext.anilist);
+  }
+  if (ext.mal) {
+    sites.mal = String(ext.mal);
+  }
+  const matchedTitle = String(record?.matchedTitle ?? record?.match?.matchedTitle ?? "").trim();
+  const displayTitle = String(record?.title ?? "").trim() || matchedTitle;
+  const names = [...new Set([displayTitle, matchedTitle].filter(Boolean))];
+  return {
+    id: String(record.id),
+    title: matchedTitle || displayTitle,
+    titleTranslate: displayTitle ? { "zh-Hans": [displayTitle] } : {},
+    names,
+    coverUrl: normalizeCoverUrl(record?.coverUrl),
+    sites,
+    season: record?.season ?? null,
+    begin: record?.season?.begin ?? "",
+    end: record?.season?.end ?? "",
+    year: record?.season?.year ?? null,
+    type: "tv",
+  };
+}
+
+function watchingRecordMatchesItem(record, targetId, item = null) {
+  const cleanedTarget = String(targetId ?? "").trim();
+  if (cleanedTarget && String(record?.id ?? "") === cleanedTarget) {
+    return true;
+  }
+  const ext = record?.externalIds ?? {};
+  const sites = item?.sites ?? {};
+  if (ext.bangumi && sites.bangumi && String(ext.bangumi) === String(sites.bangumi)) {
+    return true;
+  }
+  if (ext.bilibiliSeason && sites.bilibili && String(ext.bilibiliSeason) === String(sites.bilibili)) {
+    return true;
+  }
+  if (ext.anilist && sites.anilist && String(ext.anilist) === String(sites.anilist)) {
+    return true;
+  }
+  if (ext.mal && sites.mal && String(ext.mal) === String(sites.mal)) {
+    return true;
+  }
+  return false;
+}
 
 const TYPE_LABELS = {
   tv: "TV",
@@ -311,6 +437,8 @@ export class ScoutPanel {
     this.coverResolver = options.coverResolver;
     this.episodeCountResolver = options.episodeCountResolver;
     this.mangaSourceResolver = options.mangaSourceResolver;
+    this.reviewLexiconResolver = options.reviewLexiconResolver;
+    this.reviewAiService = options.reviewAiService ?? createReviewAiService();
     this.githubRecords = options.githubRecords;
     this.siteMode =
       options.siteMode === SITE_MODES.PASSIVE
@@ -328,6 +456,48 @@ export class ScoutPanel {
     this.recordItem = null;
     this.recognitionDraftPageUrl = null;
     this.recognitionDraftCrossPage = false;
+    this.autoRestoredDraft = false;
+    this.watchingOverviewRecords = [];
+    this.watchingOverviewPage = 0;
+    this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+    this.watchingOverviewLoading = false;
+    this.watchingOverviewRequestId = 0;
+    this.watchingCopyTimers = new WeakMap();
+    this.watchingCompletingIds = new Set();
+    this.pendingWatchingSeed = null;
+    this.reviewSelectionRange = null;
+    this.reviewLexiconOpen = false;
+    this.reviewLexiconTab = "all";
+    this.reviewLexiconFilter = "";
+    this.reviewLexiconExpanded = new Set();
+    this.reviewLexiconLoading = false;
+    this.reviewLexiconError = false;
+    this.reviewLexiconPartial = false;
+    this.reviewLexiconItemId = null;
+    this.reviewLexiconData = null;
+    this.reviewLexiconRequestId = 0;
+    this.reviewLexiconFlashTimers = new WeakMap();
+    this.reviewAiOpen = false;
+    this.reviewAiMode = REVIEW_AI_MODES.SUGGEST;
+    this.reviewAiModeTouchedItemId = null;
+    this.reviewAiItemId = null;
+    this.reviewAiSuggestLoading = false;
+    this.reviewAiSuggestError = "";
+    this.reviewAiSuggestData = null;
+    this.reviewAiSuggestFromCache = false;
+    this.reviewAiSuggestContextMeta = null;
+    this.reviewAiSuggestKey = null;
+    this.reviewAiSuggestRequestId = 0;
+    this.reviewAiAutoTriggeredItemId = null;
+    this.reviewAiPolishLoading = false;
+    this.reviewAiPolishError = "";
+    this.reviewAiPolishData = null;
+    this.reviewAiPolishContextMeta = null;
+    this.reviewAiPolishTweak = "";
+    this.reviewAiPolishRequestId = 0;
+    this.reviewAiUndoValue = null;
+    this.reviewAiCopyTimers = new WeakMap();
+    this.recordRemoteLoadInFlight = false;
     this.recordRating = null;
     this.recordMode = WATCH_MODES.ARCHIVED;
     this.recordModeSource = "auto";
@@ -336,6 +506,11 @@ export class ScoutPanel {
     this.recordWatchedEpisode = null;
     this.recordTotalEpisodes = null;
     this.recordTotalEpisodesSource = "idle";
+    this.recordAiredEpisodes = null;
+    this.recordAiredEpisodesSource = "idle";
+    this.recordEpisodesCompleted = false;
+    this.pendingCatchUpToLatest = false;
+    this.episodeLatestIconState = "latest";
     this.episodePickerOpen = false;
     this.episodePickerPage = 0;
     this.episodeLoadRequestId = 0;
@@ -869,10 +1044,19 @@ export class ScoutPanel {
       Search,
       () => this.showManualSearch(),
     );
+    this.watchingBackButton = button(
+      "在追列表",
+      Tv,
+      () => {
+        this.showWatchingOverview(this.watchingOverviewRecords);
+      },
+    );
+    this.watchingBackButton.hidden = true;
     this.resultActions = element("div", { className: "scout-actions" }, [
       this.rescanButton,
       this.aiButton,
       this.manualSearchButton,
+      this.watchingBackButton,
     ]);
 
     this.siteLink = element("a", {
@@ -1146,33 +1330,18 @@ export class ScoutPanel {
       ),
       this.recordModeHint,
     ]);
-    this.watchingBannerText = element("span", {
-      className: "scout-watching-banner-text",
-      text: "当前正在追",
+    this.episodeRowLabel = element("span", {
+      className: "scout-episode-label",
+      text: "追番进度",
     });
-    this.quickArchiveButton = button(
-      "追完归档",
-      Archive,
-      () => this.quickArchiveWatchingRecord(),
-    );
-    this.quickArchiveButton.classList.add("scout-quick-archive");
-    this.watchingBanner = element(
-      "div",
-      {
-        className: "scout-watching-banner",
-        attrs: { hidden: "" },
-      },
-      [
-        element("div", { className: "scout-watching-banner-copy" }, [
-          icon(Tv),
-          this.watchingBannerText,
-        ]),
-        this.quickArchiveButton,
-      ],
-    );
     this.episodeValue = element("span", {
       className: "scout-record-value scout-episode-value",
       text: "未记录",
+    });
+    this.episodeSubHint = element("span", {
+      className: "scout-episode-sub",
+      text: "",
+      attrs: { hidden: "" },
     });
     this.episodeDecButton = element(
       "button",
@@ -1186,18 +1355,23 @@ export class ScoutPanel {
       },
       [icon(Minus), "1"],
     );
-    this.episodeIncLabel = element("span", { text: "1 集" });
-    this.episodeIncButton = element(
+    this.episodeLatestIcon = element(
+      "span",
+      { className: "scout-episode-latest-icon", attrs: { "aria-hidden": "true" } },
+      [icon(FastForward)],
+    );
+    this.episodeLatestLabel = element("span", { text: "追至最新" });
+    this.episodeLatestButton = element(
       "button",
       {
         className: "scout-episode-quick-next",
         attrs: {
           type: "button",
-          "aria-label": "增加一集",
+          "aria-label": "追至最新已播集数",
         },
-        on: { click: () => this.stepWatchedEpisode(1) },
+        on: { click: () => this.catchUpToLatestEpisode() },
       },
-      [icon(Plus), this.episodeIncLabel],
+      [this.episodeLatestIcon, this.episodeLatestLabel],
     );
     this.episodePickerToggleLabel = element("span", { text: "选集" });
     this.episodePickerToggleButton = element(
@@ -1318,6 +1492,10 @@ export class ScoutPanel {
         this.episodeSourceHint,
       ],
     );
+    this.episodeControls = element("div", { className: "scout-episode-controls" }, [
+      this.episodeLatestButton,
+      this.episodePickerToggleButton,
+    ]);
     this.episodeRow = element(
       "div",
       {
@@ -1327,13 +1505,14 @@ export class ScoutPanel {
       [
         element("div", { className: "scout-episode-head" }, [
           element("div", { className: "scout-episode-meta" }, [
-            element("span", { className: "scout-range-label", text: "追番进度" }),
-            this.episodeValue,
+            element("div", { className: "scout-episode-primary" }, [
+              icon(Tv),
+              this.episodeRowLabel,
+              this.episodeValue,
+            ]),
+            this.episodeSubHint,
           ]),
-          element("div", { className: "scout-episode-controls" }, [
-            this.episodeIncButton,
-            this.episodePickerToggleButton,
-          ]),
+          this.episodeControls,
         ]),
         this.episodePicker,
       ],
@@ -1373,6 +1552,64 @@ export class ScoutPanel {
         return ratingButton;
       }),
     );
+    this.reviewLexiconToggle = element(
+      "button",
+      {
+        className: "scout-lexicon-toggle",
+        attrs: {
+          type: "button",
+          "aria-expanded": "false",
+          title: "展开或收起评价词盘",
+        },
+        on: {
+          mousedown: (event) => {
+            this.captureReviewSelection();
+            event.preventDefault();
+          },
+          click: () => this.toggleReviewLexicon(),
+        },
+      },
+      [
+        icon(BookOpen),
+        element("span", { text: "词盘" }),
+        icon(ChevronDown, "scout-lexicon-toggle-caret"),
+      ],
+    );
+    this.reviewAiToggleDot = element("span", {
+      className: "scout-ai-review-dot",
+      attrs: { hidden: "", "aria-hidden": "true" },
+    });
+    this.reviewAiToggle = element(
+      "button",
+      {
+        className: "scout-lexicon-toggle scout-ai-review-toggle",
+        attrs: {
+          type: "button",
+          "aria-expanded": "false",
+          title: "展开或收起 AI 评价助手",
+        },
+        on: {
+          mousedown: (event) => {
+            this.captureReviewSelection();
+            event.preventDefault();
+          },
+          click: () => this.toggleReviewAi(),
+        },
+      },
+      [
+        icon(Sparkles),
+        element("span", { text: "AI 评价" }),
+        this.reviewAiToggleDot,
+        icon(ChevronDown, "scout-lexicon-toggle-caret"),
+      ],
+    );
+    this.reviewHead = element("div", { className: "scout-review-head" }, [
+      element("span", { className: "scout-range-label", text: "短评" }),
+      element("div", { className: "scout-review-head-actions" }, [
+        this.reviewLexiconToggle,
+        this.reviewAiToggle,
+      ]),
+    ]);
     this.reviewInput = element("textarea", {
       className: "scout-review",
       name: "personal.review",
@@ -1381,18 +1618,361 @@ export class ScoutPanel {
       placeholder: "写下你的评价或备注",
       attrs: { "aria-label": "个人评价" },
       on: {
-        focus: () => this.enterRecordReviewEdit(),
-        blur: () => setTimeout(() => this.renderRecordReview(), 80),
+        focus: () => this.enterRecordReviewEdit({ preserveSelection: true }),
+        keyup: () => this.captureReviewSelection(),
+        mouseup: () => this.captureReviewSelection(),
+        select: () => this.captureReviewSelection(),
+        blur: () => {
+          this.captureReviewSelection();
+          setTimeout(() => {
+            if (!this.reviewLexiconOpen && !this.reviewAiOpen) {
+              this.renderRecordReview();
+            }
+          }, 80);
+        },
         input: () => {
+          this.captureReviewSelection();
           this.enterRecordFocusMode();
           this.recordDirty = true;
           this.setRecordStatus("正在缓存本机草稿", "progress");
           this.clearDuplicateWarning();
           this.clearDeleteArchivedConfirm();
+          if (this.reviewAiUndoValue !== null) {
+            this.reviewAiUndoValue = null;
+          }
+          if (this.reviewAiOpen) {
+            this.renderReviewAi();
+          }
           this.scheduleRecognitionDraftSave();
         },
       },
     });
+    this.reviewLexiconTabButtons = new Map();
+    this.reviewLexiconTabs = element(
+      "div",
+      {
+        className: "scout-lexicon-tabs",
+        attrs: { role: "tablist", "aria-label": "词盘分类" },
+      },
+      LEXICON_CATEGORIES.map((category) => {
+        const countNode = element("span", {
+          className: "scout-lexicon-tab-count",
+          attrs: { hidden: "" },
+        });
+        const tabButton = element(
+          "button",
+          {
+            className: "scout-lexicon-tab",
+            dataset: { tab: category.id },
+            attrs: {
+              type: "button",
+              role: "tab",
+              "aria-selected": category.id === "all" ? "true" : "false",
+            },
+            on: {
+              click: () => {
+                this.reviewLexiconTab = category.id;
+                this.renderReviewLexicon();
+              },
+            },
+          },
+          [category.label, countNode],
+        );
+        this.reviewLexiconTabButtons.set(category.id, {
+          button: tabButton,
+          countNode,
+        });
+        return tabButton;
+      }),
+    );
+    this.reviewLexiconFilterInput = element("input", {
+      type: "search",
+      className: "scout-lexicon-filter",
+      placeholder: "筛选词条…",
+      autocomplete: "off",
+      attrs: { "aria-label": "筛选词条" },
+      on: {
+        input: () => {
+          this.reviewLexiconFilter = this.reviewLexiconFilterInput.value;
+          this.renderReviewLexicon();
+        },
+        keydown: (event) => {
+          if (event.key === "Escape" && this.reviewLexiconFilterInput.value) {
+            event.stopPropagation();
+            this.reviewLexiconFilter = "";
+            this.reviewLexiconFilterInput.value = "";
+            this.renderReviewLexicon();
+          }
+        },
+      },
+    });
+    this.reviewLexiconRefreshButton = iconButton(
+      "刷新词盘数据",
+      RefreshCw,
+      () => this.loadReviewLexicon({ force: true }),
+      "scout-lexicon-refresh",
+    );
+    this.reviewLexiconToolbar = element(
+      "div",
+      { className: "scout-lexicon-toolbar" },
+      [
+        element("label", { className: "scout-lexicon-search" }, [
+          icon(Search),
+          this.reviewLexiconFilterInput,
+        ]),
+        this.reviewLexiconRefreshButton,
+      ],
+    );
+    this.reviewLexiconStatus = element("div", {
+      className: "scout-lexicon-status",
+      attrs: { hidden: "" },
+    });
+    this.reviewLexiconBody = element("div", {
+      className: "scout-lexicon-body",
+    });
+    this.reviewLexiconHint = element("div", {
+      className: "scout-lexicon-hint",
+      text: "点击插入光标处 · Alt/Option+点击复制",
+    });
+    this.reviewLexiconPanel = element(
+      "div",
+      {
+        className: "scout-lexicon",
+        attrs: {
+          hidden: "",
+          role: "region",
+          "aria-label": "评价词盘",
+        },
+      },
+      [
+        this.reviewLexiconTabs,
+        this.reviewLexiconToolbar,
+        this.reviewLexiconStatus,
+        this.reviewLexiconBody,
+        this.reviewLexiconHint,
+      ],
+    );
+    this.reviewAiTabButtons = new Map();
+    this.reviewAiTabs = element(
+      "div",
+      {
+        className: "scout-lexicon-tabs scout-ai-review-tabs",
+        attrs: { role: "tablist", "aria-label": "AI 评价模式" },
+      },
+      [
+        { id: REVIEW_AI_MODES.SUGGEST, label: "参考评价" },
+        { id: REVIEW_AI_MODES.POLISH, label: "润色草稿" },
+      ].map((tab) => {
+        const tabButton = element(
+          "button",
+          {
+            className: "scout-lexicon-tab",
+            dataset: { aiTab: tab.id },
+            attrs: {
+              type: "button",
+              role: "tab",
+              "aria-selected": tab.id === this.reviewAiMode ? "true" : "false",
+            },
+            on: {
+              click: () => this.setReviewAiMode(tab.id),
+            },
+          },
+          [tab.label],
+        );
+        this.reviewAiTabButtons.set(tab.id, tabButton);
+        return tabButton;
+      }),
+    );
+    this.reviewAiRefreshButton = iconButton(
+      "重新生成参考评价",
+      RefreshCw,
+      () => this.loadReviewAiSuggestions({ force: true }),
+      "scout-lexicon-refresh",
+    );
+    this.reviewAiSettingsButton = iconButton(
+      "AI 评价设置",
+      Settings2,
+      () => this.openSettings({ focus: "aiReview" }),
+      "scout-lexicon-refresh",
+    );
+    this.reviewAiHead = element(
+      "div",
+      { className: "scout-ai-review-head" },
+      [
+        this.reviewAiTabs,
+        element("div", { className: "scout-ai-review-tools" }, [
+          this.reviewAiRefreshButton,
+          this.reviewAiSettingsButton,
+        ]),
+      ],
+    );
+    this.reviewAiQuickCommentsToggle = element("input", {
+      type: "checkbox",
+      attrs: { "aria-label": "附带当前页评论" },
+      on: {
+        change: () =>
+          this.updateAiReviewContextOption({
+            includePageComments: this.reviewAiQuickCommentsToggle.checked,
+          }),
+      },
+    });
+    this.reviewAiQuickPageTextToggle = element("input", {
+      type: "checkbox",
+      attrs: { "aria-label": "附带清洗后的页面文本" },
+      on: {
+        change: () =>
+          this.updateAiReviewContextOption({
+            includePageText: this.reviewAiQuickPageTextToggle.checked,
+          }),
+      },
+    });
+    this.reviewAiQuickLimitButton = element("button", {
+      className: "scout-ai-review-context-limit",
+      attrs: { type: "button", title: "前往设置调整页面语料上限字符数" },
+      on: { click: () => this.openSettings({ focus: "aiReviewPageContext" }) },
+    });
+    this.reviewAiContextHint = element("span", {
+      className: "scout-ai-review-context-hint",
+      text: "非当前页",
+      attrs: { hidden: "", title: "当前展示的是其他作品的记录，不会抓取本页 DOM 语料" },
+    });
+    this.reviewAiContextBar = element(
+      "div",
+      { className: "scout-ai-review-context-bar", attrs: { hidden: "" } },
+      [
+        element("div", { className: "scout-ai-review-context-toggles" }, [
+          element("span", { className: "scout-ai-review-context-label", text: "语料" }),
+          element(
+            "label",
+            {
+              className: "scout-ai-review-context-check",
+              attrs: { title: "附带当前页清洗后的评论（支持 B 站评论区与番剧短评）" },
+            },
+            [this.reviewAiQuickCommentsToggle, element("span", { text: "评论" })],
+          ),
+          element(
+            "label",
+            {
+              className: "scout-ai-review-context-check",
+              attrs: { title: "附带当前页清洗后的正文与讨论文本（自动跳过侧栏推荐与播放器）" },
+            },
+            [this.reviewAiQuickPageTextToggle, element("span", { text: "页面文本" })],
+          ),
+          this.reviewAiContextHint,
+        ]),
+        this.reviewAiQuickLimitButton,
+      ],
+    );
+    this.reviewAiUndoButton = element(
+      "button",
+      {
+        className: "scout-ai-review-btn scout-ai-review-btn-ghost",
+        attrs: { type: "button" },
+        on: { click: () => this.undoAiReviewApply() },
+      },
+      [icon(RotateCcw), element("span", { text: "撤销" })],
+    );
+    this.reviewAiUndoDismissButton = element(
+      "button",
+      {
+        className: "scout-ai-review-dismiss",
+        attrs: { type: "button", "aria-label": "关闭撤销提示", title: "关闭" },
+        on: {
+          click: () => {
+            this.reviewAiUndoValue = null;
+            this.renderReviewAi();
+          },
+        },
+      },
+      [icon(X)],
+    );
+    this.reviewAiUndoBar = element(
+      "div",
+      { className: "scout-ai-review-undo", attrs: { hidden: "" } },
+      [
+        element("span", { text: "已填入 AI 内容到短评框" }),
+        element("div", { className: "scout-ai-review-undo-actions" }, [
+          this.reviewAiUndoButton,
+          this.reviewAiUndoDismissButton,
+        ]),
+      ],
+    );
+    this.reviewAiTweakInput = element("input", {
+      type: "text",
+      className: "scout-ai-review-tweak-input",
+      maxLength: 200,
+      autocomplete: "off",
+      placeholder: "微调要求（可选，如：更简短、提一下配乐）",
+      attrs: { "aria-label": "润色微调要求" },
+      on: {
+        input: () => {
+          this.reviewAiPolishTweak = this.reviewAiTweakInput.value;
+          this.syncReviewAiTweakChips();
+        },
+        keydown: (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            this.runReviewAiPolish();
+          }
+        },
+      },
+    });
+    this.reviewAiPolishRunButton = element(
+      "button",
+      {
+        className: "scout-ai-review-btn scout-ai-review-btn-primary",
+        attrs: { type: "button" },
+        on: { click: () => this.runReviewAiPolish() },
+      },
+      [icon(Sparkles), element("span", { text: "润色" })],
+    );
+    this.reviewAiTweakChipButtons = POLISH_QUICK_TWEAKS.map((tweak) =>
+      element("button", {
+        className: "scout-ai-review-tweak-chip",
+        text: tweak,
+        dataset: { tweak },
+        attrs: { type: "button" },
+        on: {
+          click: () => {
+            const next = this.reviewAiPolishTweak.trim() === tweak ? "" : tweak;
+            this.reviewAiPolishTweak = next;
+            this.reviewAiTweakInput.value = next;
+            this.syncReviewAiTweakChips();
+            this.reviewAiTweakInput.focus({ preventScroll: true });
+          },
+        },
+      }),
+    );
+    this.reviewAiPolishControls = element(
+      "div",
+      { className: "scout-ai-review-polish-controls", attrs: { hidden: "" } },
+      [
+        element("div", { className: "scout-ai-review-polish-bar" }, [
+          this.reviewAiTweakInput,
+          this.reviewAiPolishRunButton,
+        ]),
+        element("div", { className: "scout-ai-review-tweaks" }, this.reviewAiTweakChipButtons),
+      ],
+    );
+    this.reviewAiBody = element("div", { className: "scout-ai-review-body" });
+    this.reviewAiPanel = element(
+      "div",
+      {
+        className: "scout-lexicon scout-ai-review",
+        attrs: {
+          hidden: "",
+          role: "region",
+          "aria-label": "AI 评价助手",
+        },
+      },
+      [
+        this.reviewAiHead,
+        this.reviewAiContextBar,
+        this.reviewAiUndoBar,
+        this.reviewAiPolishControls,
+        this.reviewAiBody,
+      ],
+    );
     this.reviewDisplayText = element("span", {
       className: "scout-review-display-text",
     });
@@ -1429,6 +2009,14 @@ export class ScoutPanel {
       className: "scout-footer-status",
       text: "尚未填写",
     });
+    this.markCompletedButton = button(
+      "标记为已看完",
+      CircleCheck,
+      () => this.savePersonalRecord({ forceArchive: true }),
+    );
+    this.markCompletedButton.classList.add("scout-button-complete");
+    this.markCompletedButton.hidden = true;
+    this.markCompletedButton.title = "直接移出正在追，并将当前评分与短评归档到已看完";
     this.saveRecordButton = button(
       "同步到 GitHub",
       Save,
@@ -1586,21 +2174,24 @@ export class ScoutPanel {
           ]),
         ]),
         this.recordModeBar,
-        this.watchingBanner,
         this.episodeRow,
         element("div", { className: "scout-record-rating-head" }, [
           element("span", { className: "scout-range-label", text: "我的评分" }),
           this.recordRatingValue,
         ]),
         ratingOptions,
+        this.reviewHead,
         this.reviewInput,
         this.reviewDisplay,
+        this.reviewLexiconPanel,
+        this.reviewAiPanel,
         this.duplicateWarning,
         this.deleteConfirm,
         element("div", { className: "scout-record-footer" }, [
           this.recordStatus,
           element("div", { className: "scout-record-actions" }, [
             this.clearRecordButton,
+            this.markCompletedButton,
             this.saveRecordButton,
           ]),
         ]),
@@ -1620,6 +2211,196 @@ export class ScoutPanel {
       ],
     );
     this.diagnostics.hidden = true;
+
+    this.watchingOverviewCount = element("span", {
+      className: "scout-watching-count",
+      text: "0",
+    });
+    this.watchingOverviewHeading = element(
+      "div",
+      { className: "scout-watching-heading" },
+      [
+        element("span", { className: "scout-watching-heading-label", text: "全部在追" }),
+        this.watchingOverviewCount,
+      ],
+    );
+    this.watchingFilterButtons = new Map();
+    this.watchingFilterBar = element(
+      "div",
+      {
+        className: "scout-watching-filters",
+        attrs: { hidden: "", role: "tablist", "aria-label": "在追列表筛选" },
+      },
+      [
+        { id: WATCHING_SHELF_FILTERS.ALL, label: "全部" },
+        { id: WATCHING_SHELF_FILTERS.WATCHING, label: "在追" },
+        { id: WATCHING_SHELF_FILTERS.PLAN, label: "待看" },
+      ].map((tab) => {
+        const countEl = element("span", { className: "scout-watching-filter-count", text: "0" });
+        const tabBtn = element(
+          "button",
+          {
+            className: `scout-watching-filter-btn${tab.id === WATCHING_SHELF_FILTERS.ALL ? " is-active" : ""}`,
+            dataset: { filter: tab.id },
+            attrs: {
+              type: "button",
+              role: "tab",
+              "aria-selected": tab.id === WATCHING_SHELF_FILTERS.ALL ? "true" : "false",
+            },
+            on: {
+              click: () => {
+                if (this.watchingOverviewFilter === tab.id) {
+                  return;
+                }
+                this.watchingOverviewFilter = tab.id;
+                this.watchingOverviewPage = 0;
+                this.renderWatchingOverviewList(this.watchingOverviewRecords);
+              },
+            },
+          },
+          [element("span", { text: tab.label }), countEl],
+        );
+        this.watchingFilterButtons.set(tab.id, { button: tabBtn, countEl });
+        return tabBtn;
+      }),
+    );
+    this.watchingOverviewRange = element("span", {
+      className: "scout-watching-range",
+      attrs: { hidden: "" },
+    });
+    this.watchingRefreshIcon = icon(RefreshCw);
+    this.watchingRefreshButton = element(
+      "button",
+      {
+        className: "scout-watching-refresh",
+        attrs: {
+          type: "button",
+          title: "刷新正在追列表",
+          "aria-label": "刷新正在追列表",
+        },
+        on: {
+          click: () => {
+            void this.refreshWatchingOverview({ force: true, showFallbackIfEmpty: true });
+          },
+        },
+      },
+      [this.watchingRefreshIcon],
+    );
+    this.watchingOverviewStatus = element(
+      "div",
+      {
+        className: "scout-watching-skeleton-list",
+        attrs: { hidden: "", role: "status", "aria-label": "正在同步正在追列表" },
+      },
+      Array.from({ length: 4 }, () =>
+        element("div", { className: "scout-watching-skeleton-card" }, [
+          element("span", { className: "scout-watching-skeleton-thumb" }),
+          element("div", { className: "scout-watching-skeleton-lines" }, [
+            element("span", { className: "scout-watching-skeleton-line is-title" }),
+            element("span", { className: "scout-watching-skeleton-line is-meta" }),
+          ]),
+          element("span", { className: "scout-watching-skeleton-action" }),
+        ]),
+      ),
+    );
+    this.watchingOverviewList = element("div", {
+      className: "scout-watching-list",
+      attrs: { role: "list", "aria-label": "正在追的番剧" },
+    });
+    this.watchingPagePrevButton = element(
+      "button",
+      {
+        className: "scout-watching-page-btn",
+        attrs: { type: "button", "aria-label": "上一页" },
+        on: {
+          click: () => this.setWatchingOverviewPage(this.watchingOverviewPage - 1),
+        },
+      },
+      [icon(ChevronLeft), element("span", { text: "上一页" })],
+    );
+    this.watchingPageNumbers = element("div", {
+      className: "scout-watching-page-numbers",
+    });
+    this.watchingPageNextButton = element(
+      "button",
+      {
+        className: "scout-watching-page-btn",
+        attrs: { type: "button", "aria-label": "下一页" },
+        on: {
+          click: () => this.setWatchingOverviewPage(this.watchingOverviewPage + 1),
+        },
+      },
+      [element("span", { text: "下一页" }), icon(ChevronRight)],
+    );
+    this.watchingOverviewPager = element(
+      "nav",
+      {
+        className: "scout-watching-pager",
+        attrs: { hidden: "", "aria-label": "在追列表分页" },
+      },
+      [
+        this.watchingPagePrevButton,
+        this.watchingPageNumbers,
+        this.watchingPageNextButton,
+      ],
+    );
+    this.watchingDraftTitleNode = element("span", {
+      className: "scout-watching-draft-title",
+    });
+    this.watchingDraftFallbackButton = element(
+      "button",
+      {
+        className: "scout-watching-draft-link",
+        attrs: { type: "button" },
+        on: {
+          click: () => {
+            const candidate =
+              this.findEligibleCachedDraft({ requirePendingContent: true }) ??
+              this.findEligibleCachedDraft();
+            this.watchingOverviewSection.hidden = true;
+            if (!candidate || !this.restoreCachedRecognition({ candidate })) {
+              this.showWatchingOverview(this.watchingOverviewRecords);
+              this.showToast("暂无未提交的识别草稿");
+            }
+          },
+        },
+      },
+      [element("span", { text: "继续编辑" }), icon(ChevronRight)],
+    );
+    this.watchingOverviewFooter = element(
+      "div",
+      { className: "scout-watching-overview-footer", attrs: { hidden: "" } },
+      [
+        element("div", { className: "scout-watching-draft-copy" }, [
+          element("span", { className: "scout-watching-draft-badge", text: "草稿" }),
+          this.watchingDraftTitleNode,
+        ]),
+        this.watchingDraftFallbackButton,
+      ],
+    );
+    this.watchingOverviewSection = element(
+      "section",
+      {
+        className: "scout-section scout-watching-overview",
+        attrs: { hidden: "" },
+      },
+      [
+        element("div", { className: "scout-watching-overview-head" }, [
+          element("div", { className: "scout-watching-head-left" }, [
+            this.watchingOverviewHeading,
+            this.watchingFilterBar,
+          ]),
+          element("div", { className: "scout-watching-head-right" }, [
+            this.watchingOverviewRange,
+            this.watchingRefreshButton,
+          ]),
+        ]),
+        this.watchingOverviewStatus,
+        this.watchingOverviewList,
+        this.watchingOverviewPager,
+        this.watchingOverviewFooter,
+      ],
+    );
 
     this.resultHead = element("div", { className: "scout-result-head" }, [
       this.coverFrame,
@@ -1645,6 +2426,7 @@ export class ScoutPanel {
       },
     }, [
       this.resultHead,
+      this.watchingOverviewSection,
       this.manualSearchSection,
       this.batchSection,
       this.resultListSection,
@@ -1778,6 +2560,139 @@ export class ScoutPanel {
       max: "16000",
       step: "500",
     });
+
+    this.aiReviewEnabled = element("input", {
+      type: "checkbox",
+      name: "aiReview.enabled",
+      checked: settings.aiReview.enabled,
+      on: { change: () => this.syncSettingsDisabledState() },
+    });
+    this.aiReviewAutoSummarize = element("input", {
+      type: "checkbox",
+      name: "aiReview.autoSummarize",
+      checked: settings.aiReview.autoSummarize,
+    });
+    this.aiReviewAutoGenerateOnOpen = element("input", {
+      type: "checkbox",
+      name: "aiReview.autoGenerateOnOpen",
+      checked: settings.aiReview.autoGenerateOnOpen,
+    });
+    this.aiReviewShowSummary = element("input", {
+      type: "checkbox",
+      name: "aiReview.showSummary",
+      checked: settings.aiReview.showSummary,
+    });
+    this.aiReviewStyle = element(
+      "select",
+      { className: "scout-select", name: "aiReview.style" },
+      REVIEW_AI_STYLE_OPTIONS.map((option) =>
+        element("option", { value: option.id, text: option.label }),
+      ),
+    );
+    this.aiReviewLength = element(
+      "select",
+      { className: "scout-select", name: "aiReview.length" },
+      REVIEW_AI_LENGTH_OPTIONS.map((option) =>
+        element("option", { value: option.id, text: option.label }),
+      ),
+    );
+    this.aiReviewSuggestionCount = element(
+      "select",
+      { className: "scout-select", name: "aiReview.suggestionCount" },
+      [2, 3, 4, 5].map((count) =>
+        element("option", { value: String(count), text: `${count} 条` }),
+      ),
+    );
+    this.aiReviewIncludeLexicon = element("input", {
+      type: "checkbox",
+      name: "aiReview.includeLexicon",
+      checked: settings.aiReview.includeLexicon,
+    });
+    this.aiReviewIncludePageComments = element("input", {
+      type: "checkbox",
+      name: "aiReview.includePageComments",
+      checked: settings.aiReview.includePageComments,
+      on: { change: () => this.syncSettingsDisabledState() },
+    });
+    this.aiReviewIncludePageText = element("input", {
+      type: "checkbox",
+      name: "aiReview.includePageText",
+      checked: settings.aiReview.includePageText,
+      on: { change: () => this.syncSettingsDisabledState() },
+    });
+    this.aiReviewMaxPageContextChars = element("input", {
+      type: "number",
+      name: "aiReview.maxPageContextChars",
+      min: String(MIN_AI_REVIEW_PAGE_CONTEXT_CHARS),
+      max: String(MAX_AI_REVIEW_PAGE_CONTEXT_CHARS),
+      step: "100",
+      value: String(settings.aiReview.maxPageContextChars),
+    });
+    this.aiReviewAvoidSpoilers = element("input", {
+      type: "checkbox",
+      name: "aiReview.avoidSpoilers",
+      checked: settings.aiReview.avoidSpoilers,
+    });
+    this.aiReviewExtraInstruction = element("textarea", {
+      className: "scout-textarea",
+      name: "aiReview.extraInstruction",
+      attrs: {
+        rows: "2",
+        maxlength: "400",
+        placeholder: "例如：优先聊演出和节奏，不要堆砌感叹号",
+      },
+    });
+    this.aiReviewSystemPrompt = element("textarea", {
+      className: "scout-textarea",
+      name: "aiReview.systemPrompt",
+      attrs: {
+        rows: "3",
+        maxlength: "1600",
+        placeholder: "留空使用默认系统提示词（默认强调简短自然、不写套话）",
+      },
+    });
+    this.aiReviewSuggestTemplate = element("textarea", {
+      className: "scout-textarea",
+      name: "aiReview.suggestTemplate",
+      attrs: {
+        rows: "4",
+        maxlength: "2400",
+        placeholder: "留空使用默认参考评价模板（默认短句精简、宁短勿长）",
+      },
+    });
+    this.aiReviewPolishTemplate = element("textarea", {
+      className: "scout-textarea",
+      name: "aiReview.polishTemplate",
+      attrs: {
+        rows: "4",
+        maxlength: "2400",
+        placeholder: "留空使用默认润色模板（默认贴近原意、不主动拉长）",
+      },
+    });
+    this.aiReviewResetButton = button(
+      "恢复默认评价设置",
+      RotateCcw,
+      () => {
+        this.populateAiReviewSettings(DEFAULT_AI_REVIEW_CONFIG);
+        this.syncSettingsDisabledState();
+        this.showToast("已恢复默认 AI 评价设置，点击保存后生效");
+      },
+    );
+    this.aiReviewClearCacheButton = button(
+      "清空评价缓存",
+      Trash2,
+      () => {
+        this.reviewAiService?.clear();
+        this.reviewAiSuggestData = null;
+        this.reviewAiSuggestFromCache = false;
+        this.reviewAiSuggestContextMeta = null;
+        this.reviewAiSuggestKey = null;
+        this.reviewAiSuggestError = "";
+        this.reviewAiAutoTriggeredItemId = null;
+        this.renderReviewAi();
+        this.showToast("已清空本机 AI 评价缓存");
+      },
+    );
 
     this.githubEnabled = element("input", {
       type: "checkbox",
@@ -2048,9 +2963,52 @@ export class ScoutPanel {
           this.field("页面上下文上限（字符）", this.maxContextChars),
           element("p", {
             className: "scout-note",
-            text: "密钥仅保存在本机 Tampermonkey 存储中，不会写入当前 Git 仓库。",
+            text: "密钥与模型供 AI 识别与 AI 评价共用，仅保存在本机油猴扩展存储（无扩展接口时回退浏览器 localStorage），不会写入 GitHub 仓库。",
           }),
         ]),
+        (this.aiReviewSection = element("section", { className: "scout-section" }, [
+          element("h3", { className: "scout-section-title" }, [
+            icon(Sparkles),
+            "AI 评价",
+          ]),
+          this.switchRow("启用 AI 评价（短评栏入口）", this.aiReviewEnabled),
+          this.switchRow("识别到未写短评的作品时自动总结与生成", this.aiReviewAutoSummarize),
+          this.switchRow("展开「AI 评价」时自动生成参考评价", this.aiReviewAutoGenerateOnOpen),
+          this.switchRow("附带一句话看点总结", this.aiReviewShowSummary),
+          element("div", { className: "scout-field-grid scout-field-grid-3" }, [
+            this.field("表达风格", this.aiReviewStyle),
+            this.field("默认篇幅", this.aiReviewLength),
+            this.field("候选条数", this.aiReviewSuggestionCount),
+          ]),
+          this.switchRow("附带词盘上下文（简介、角色、声优、标签）", this.aiReviewIncludeLexicon),
+          this.switchRow("附带当前页评论作为语境参考（支持 B 站评论区）", this.aiReviewIncludePageComments),
+          this.switchRow("附带清洗后的页面正文与讨论文本", this.aiReviewIncludePageText),
+          this.field("页面语料上限（字符）", this.aiReviewMaxPageContextChars),
+          element("p", {
+            className: "scout-note",
+            text: `评论与页面文本共用此上限（${MIN_AI_REVIEW_PAGE_CONTEXT_CHARS}–${MAX_AI_REVIEW_PAGE_CONTEXT_CHARS} 字）；同时开启时优先给评论最多 60% 并自动去重，仅在生成或润色时读取当前页。`,
+          }),
+          this.switchRow("提醒 AI 避免剧透", this.aiReviewAvoidSpoilers),
+          this.field("补充要求（可选）", this.aiReviewExtraInstruction),
+          element("details", { className: "scout-manga-details" }, [
+            element("summary", { text: "自定义提示词（高级，留空用默认）" }),
+            element("p", {
+              className: "scout-note",
+              text: `可用占位符：${AI_REVIEW_PLACEHOLDERS.join(" ")}。自定义模板会自动附加 JSON 输出格式约束。`,
+            }),
+            this.field("系统提示词", this.aiReviewSystemPrompt),
+            this.field("参考评价模板", this.aiReviewSuggestTemplate),
+            this.field("润色草稿模板", this.aiReviewPolishTemplate),
+          ]),
+          element("div", { className: "scout-actions" }, [
+            this.aiReviewResetButton,
+            this.aiReviewClearCacheButton,
+          ]),
+          element("p", {
+            className: "scout-note",
+            text: "复用上方 DeepSeek 密钥与模型，即使关闭「启用 AI 识别」也可单独使用；配置与 7 天参考评价缓存均仅保存在本机。",
+          }),
+        ])),
         element("section", { className: "scout-section" }, [
           element("h3", { className: "scout-section-title" }, [
             icon(Github),
@@ -2237,6 +3195,7 @@ export class ScoutPanel {
     this.githubBranch.value = settings.github.branch;
     this.githubToken.value = settings.github.token;
     this.githubLastSyncedAt = settings.github.lastSyncedAt;
+    this.populateAiReviewSettings(settings.aiReview);
     this.populateMangaPromptSettings(settings.mangaPrompt);
     if (!preserveGithubConnection) {
       this.githubConnectionStatus.textContent = this.githubLastSyncedAt
@@ -2268,12 +3227,32 @@ export class ScoutPanel {
       indexControlsDisabled ||
       this.indexSource.value !== INDEX_SOURCES.CUSTOM;
 
-    const aiDisabled = !this.aiEnabled.checked;
-    this.aiAutoFallback.disabled = aiDisabled;
-    this.apiKey.disabled = aiDisabled;
-    this.aiBaseUrl.disabled = aiDisabled;
-    this.aiModel.disabled = aiDisabled;
-    this.maxContextChars.disabled = aiDisabled;
+    const aiRecognitionDisabled = !this.aiEnabled.checked;
+    const aiReviewDisabled = !this.aiReviewEnabled.checked;
+    const deepSeekCredentialsDisabled = aiRecognitionDisabled && aiReviewDisabled;
+    this.aiAutoFallback.disabled = aiRecognitionDisabled;
+    this.apiKey.disabled = deepSeekCredentialsDisabled;
+    this.aiBaseUrl.disabled = deepSeekCredentialsDisabled;
+    this.aiModel.disabled = deepSeekCredentialsDisabled;
+    this.maxContextChars.disabled = aiRecognitionDisabled;
+    this.aiReviewAutoSummarize.disabled = aiReviewDisabled;
+    this.aiReviewAutoGenerateOnOpen.disabled = aiReviewDisabled;
+    this.aiReviewShowSummary.disabled = aiReviewDisabled;
+    this.aiReviewStyle.disabled = aiReviewDisabled;
+    this.aiReviewLength.disabled = aiReviewDisabled;
+    this.aiReviewSuggestionCount.disabled = aiReviewDisabled;
+    this.aiReviewIncludeLexicon.disabled = aiReviewDisabled;
+    this.aiReviewIncludePageComments.disabled = aiReviewDisabled;
+    this.aiReviewIncludePageText.disabled = aiReviewDisabled;
+    this.aiReviewMaxPageContextChars.disabled =
+      aiReviewDisabled ||
+      (!this.aiReviewIncludePageComments.checked &&
+        !this.aiReviewIncludePageText.checked);
+    this.aiReviewAvoidSpoilers.disabled = aiReviewDisabled;
+    this.aiReviewExtraInstruction.disabled = aiReviewDisabled;
+    this.aiReviewSystemPrompt.disabled = aiReviewDisabled;
+    this.aiReviewSuggestTemplate.disabled = aiReviewDisabled;
+    this.aiReviewPolishTemplate.disabled = aiReviewDisabled;
     this.aiButton.disabled = this.busy;
   }
 
@@ -2374,6 +3353,47 @@ export class ScoutPanel {
     }
   }
 
+  populateAiReviewSettings(aiReviewSettings = DEFAULT_AI_REVIEW_CONFIG) {
+    const config = normalizeAiReviewConfig(aiReviewSettings);
+    this.aiReviewEnabled.checked = config.enabled;
+    this.aiReviewAutoSummarize.checked = config.autoSummarize;
+    this.aiReviewAutoGenerateOnOpen.checked = config.autoGenerateOnOpen;
+    this.aiReviewShowSummary.checked = config.showSummary;
+    this.aiReviewStyle.value = config.style;
+    this.aiReviewLength.value = config.length;
+    this.aiReviewSuggestionCount.value = String(config.suggestionCount);
+    this.aiReviewIncludeLexicon.checked = config.includeLexicon;
+    this.aiReviewIncludePageComments.checked = config.includePageComments;
+    this.aiReviewIncludePageText.checked = config.includePageText;
+    this.aiReviewMaxPageContextChars.value = String(config.maxPageContextChars);
+    this.aiReviewAvoidSpoilers.checked = config.avoidSpoilers;
+    this.aiReviewExtraInstruction.value = config.extraInstruction;
+    this.aiReviewSystemPrompt.value = config.systemPrompt;
+    this.aiReviewSuggestTemplate.value = config.suggestTemplate;
+    this.aiReviewPolishTemplate.value = config.polishTemplate;
+  }
+
+  collectAiReviewSettings() {
+    return {
+      enabled: this.aiReviewEnabled.checked,
+      autoSummarize: this.aiReviewAutoSummarize.checked,
+      autoGenerateOnOpen: this.aiReviewAutoGenerateOnOpen.checked,
+      showSummary: this.aiReviewShowSummary.checked,
+      style: this.aiReviewStyle.value,
+      length: this.aiReviewLength.value,
+      suggestionCount: Number(this.aiReviewSuggestionCount.value),
+      includeLexicon: this.aiReviewIncludeLexicon.checked,
+      includePageComments: this.aiReviewIncludePageComments.checked,
+      includePageText: this.aiReviewIncludePageText.checked,
+      maxPageContextChars: Number(this.aiReviewMaxPageContextChars.value),
+      avoidSpoilers: this.aiReviewAvoidSpoilers.checked,
+      extraInstruction: this.aiReviewExtraInstruction.value,
+      systemPrompt: this.aiReviewSystemPrompt.value,
+      suggestTemplate: this.aiReviewSuggestTemplate.value,
+      polishTemplate: this.aiReviewPolishTemplate.value,
+    };
+  }
+
   populateMangaPromptSettings(promptSettings = DEFAULT_MANGA_PROMPT_CONFIG) {
     const config = {
       ...DEFAULT_MANGA_PROMPT_CONFIG,
@@ -2419,31 +3439,7 @@ export class ScoutPanel {
       },
       this.settingsStore.get().mangaPrompt,
     );
-    let copied = false;
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(prompt);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) {
-      try {
-        const textarea = document.createElement("textarea");
-        textarea.value = prompt;
-        textarea.setAttribute("readonly", "");
-        textarea.style.position = "fixed";
-        textarea.style.top = "-9999px";
-        document.body.append(textarea);
-        textarea.focus();
-        textarea.select();
-        copied = document.execCommand("copy");
-        textarea.remove();
-      } catch {
-        copied = false;
-      }
-    }
+    const copied = await this.copyTextToClipboard(prompt);
     if (!copied) {
       this.showToast("复制失败，请检查剪贴板权限", { tone: "error" });
       return;
@@ -2508,6 +3504,7 @@ export class ScoutPanel {
         model: this.aiModel.value,
         maxContextChars: Number(this.maxContextChars.value),
       },
+      aiReview: this.collectAiReviewSettings(),
       github: this.collectGithubSettings(),
       mangaPrompt: this.collectMangaPromptSettings(),
     });
@@ -2526,6 +3523,25 @@ export class ScoutPanel {
     ) {
       this.renderBatchCards();
     }
+    const githubChanged =
+      Boolean(previous?.github?.enabled) !== Boolean(settings?.github?.enabled) ||
+      String(previous?.github?.repositoryUrl ?? "").trim() !==
+        String(settings?.github?.repositoryUrl ?? "").trim() ||
+      String(previous?.github?.branch ?? "").trim() !==
+        String(settings?.github?.branch ?? "").trim() ||
+      String(previous?.github?.token ?? "").trim() !==
+        String(settings?.github?.token ?? "").trim();
+    if (githubChanged) {
+      this.watchingOverviewRecords = [];
+      this.watchingOverviewPage = 0;
+      this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+      this.watchingOverviewRequestId += 1;
+      if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden && !this.currentResult) {
+        this.prepareInitialPanelView();
+      } else {
+        this.syncWatchingBackButton();
+      }
+    }
     if (
       options.reloadGithub !== false &&
       this.recordItem?.id &&
@@ -2533,6 +3549,7 @@ export class ScoutPanel {
     ) {
       this.loadRemoteRecordForCurrentItem();
     }
+    this.syncReviewAiAfterSettingsChange(settings);
     return settings;
   }
 
@@ -2559,6 +3576,7 @@ export class ScoutPanel {
     ) {
       this.renderBatchCards();
     }
+    this.syncReviewAiAfterSettingsChange(settings);
   }
 
   async runGithubTemplateCheck() {
@@ -2729,6 +3747,955 @@ export class ScoutPanel {
     }
   }
 
+  async copyTextToClipboard(text) {
+    const value = String(text ?? "");
+    if (!value) {
+      return false;
+    }
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+        // Fallback to hidden textarea copy below.
+      }
+    }
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = value;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.top = "-9999px";
+      document.body.append(textarea);
+      textarea.focus();
+      textarea.select();
+      const ok = document.execCommand("copy");
+      textarea.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  getWatchingRepoContext() {
+    try {
+      return resolveWatchingRepoConfig(this.githubRecords?.getConfig?.());
+    } catch {
+      return null;
+    }
+  }
+
+  watchingShelfRepoKey() {
+    return this.getWatchingRepoContext()?.repoKey ?? "";
+  }
+
+  readWatchingShelfCache() {
+    const repoKey = this.watchingShelfRepoKey();
+    if (!repoKey) {
+      return null;
+    }
+    const raw = readStorageRaw(WATCHING_SHELF_CACHE_KEY, "");
+    if (!raw) {
+      return null;
+    }
+    try {
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const entry = parsed?.[repoKey];
+      if (!entry || !Array.isArray(entry.records)) {
+        return null;
+      }
+      const updatedAt = Number(entry.updatedAt) || 0;
+      return {
+        records: normalizeWatchingShelfRecords(entry.records),
+        updatedAt,
+        fresh: Date.now() - updatedAt < WATCHING_SHELF_CACHE_TTL_MS,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  writeWatchingShelfCache(records) {
+    const repoKey = this.watchingShelfRepoKey();
+    const normalized = normalizeWatchingShelfRecords(records);
+    this.watchingOverviewRecords = normalized;
+    if (!repoKey) {
+      return normalized;
+    }
+    let store = {};
+    try {
+      const raw = readStorageRaw(WATCHING_SHELF_CACHE_KEY, "");
+      const parsed = raw ? (typeof raw === "string" ? JSON.parse(raw) : raw) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        store = parsed;
+      }
+    } catch {
+      store = {};
+    }
+    writeStorageRaw(
+      WATCHING_SHELF_CACHE_KEY,
+      JSON.stringify({
+        ...store,
+        [repoKey]: {
+          records: normalized,
+          updatedAt: Date.now(),
+        },
+      }),
+    );
+    return normalized;
+  }
+
+  upsertWatchingShelfRecord(record) {
+    if (!record?.id) {
+      return;
+    }
+    const existing =
+      this.watchingOverviewRecords.length > 0
+        ? this.watchingOverviewRecords
+        : this.readWatchingShelfCache()?.records ?? [];
+    const filtered = existing.filter(
+      (entry) => String(entry.id) !== String(record.id),
+    );
+    const updated = this.writeWatchingShelfCache([record, ...filtered]);
+    this.syncWatchingBackButton();
+    if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+      this.renderWatchingOverviewList(updated);
+    }
+  }
+
+  removeWatchingShelfRecord(targetId, item = null) {
+    const existing =
+      this.watchingOverviewRecords.length > 0
+        ? this.watchingOverviewRecords
+        : this.readWatchingShelfCache()?.records ?? [];
+    const next = existing.filter(
+      (entry) => !watchingRecordMatchesItem(entry, targetId, item),
+    );
+    if (next.length === existing.length) {
+      return;
+    }
+    const updated = this.writeWatchingShelfCache(next);
+    this.syncWatchingBackButton();
+    if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+      if (updated.length > 0) {
+        this.renderWatchingOverviewList(updated);
+      } else {
+        this.watchingOverviewSection.hidden = true;
+        if (!this.restoreCachedRecognition()) {
+          this.resetToIdleView();
+        }
+      }
+    }
+  }
+
+  syncWatchingBackButton() {
+    if (!this.watchingBackButton) {
+      return;
+    }
+    this.watchingBackButton.hidden = !(
+      this.watchingOverviewRecords.length > 0 &&
+      Boolean(this.currentResult) &&
+      this.watchingOverviewSection?.hidden !== false
+    );
+  }
+
+  isArchivedDraft(draft) {
+    if (!draft) {
+      return false;
+    }
+    const itemId = String(draft?.selectedResult?.item?.id ?? draft?.item?.id ?? "").trim();
+    const stored = itemId ? this.personalRecordStore?.get?.(itemId) : null;
+    return isDraftAlreadyArchived(draft, stored);
+  }
+
+  isPendingDraft(draft) {
+    if (!draft) {
+      return false;
+    }
+    const itemId = String(draft?.selectedResult?.item?.id ?? draft?.item?.id ?? "").trim();
+    const stored = itemId ? this.personalRecordStore?.get?.(itemId) : null;
+    return isInitialOpenDraft(draft, stored);
+  }
+
+  hasCurrentPendingDraft() {
+    if (!this.recordItem?.id) {
+      return false;
+    }
+    if (this.recordDirty) {
+      return true;
+    }
+    const stored = this.personalRecordStore?.get?.(this.recordItem.id) ?? null;
+    const currentSnapshot = {
+      rating: this.recordRating,
+      review: this.reviewInput?.value ?? "",
+      mode: this.recordMode,
+      watchedEpisode: this.recordWatchedEpisode,
+      remoteSource: this.recordRemoteSource,
+      syncedFromRemote: stored?.syncedFromRemote === true,
+    };
+    return isInitialOpenDraft(currentSnapshot, stored);
+  }
+
+  findEligibleCachedDraft({ requirePendingContent = false } = {}) {
+    const currentPageDraft = this.recognitionCache?.get(location.href);
+    if (currentPageDraft) {
+      if (this.isArchivedDraft(currentPageDraft)) {
+        this.recognitionCache?.clear(location.href);
+        const itemId = currentPageDraft?.selectedResult?.item?.id ?? currentPageDraft?.item?.id;
+        if (itemId) {
+          this.recognitionCache?.clearItem(itemId);
+        }
+      } else if (!requirePendingContent || this.isPendingDraft(currentPageDraft)) {
+        return { draft: currentPageDraft, pageUrl: null, crossPage: false };
+      }
+    }
+    const staleIds = [];
+    const latestOther =
+      this.recognitionCache?.getLatest({
+        excludePageUrl: location.href,
+        predicate: (entry) => {
+          if (this.isArchivedDraft(entry)) {
+            const id = entry?.selectedResult?.item?.id ?? entry?.item?.id;
+            if (id) {
+              staleIds.push(id);
+            }
+            return false;
+          }
+          return !requirePendingContent || this.isPendingDraft(entry);
+        },
+      }) ?? null;
+    for (const id of staleIds) {
+      this.recognitionCache?.clearItem(id);
+    }
+    if (!latestOther) {
+      return null;
+    }
+    return {
+      draft: latestOther.draft,
+      pageUrl: latestOther.pageUrl,
+      crossPage: true,
+    };
+  }
+
+  resetToIdleView() {
+    this.currentResult = null;
+    this.selectedResult = null;
+    this.recordItem = null;
+    this.recordRemoteRecord = null;
+    this.recordRemoteSource = null;
+    this.recordDirty = false;
+    this.recognitionDraftPageUrl = null;
+    this.recognitionDraftCrossPage = false;
+    this.autoRestoredDraft = false;
+    this.episodePickerOpen = false;
+    this.resetReviewLexicon({ close: true });
+    this.resetReviewAi({ close: true });
+    this.setSelectedCover(null);
+    this.resultBadge.textContent = "等待识别";
+    this.resultBadge.dataset.tone = "none";
+    this.resultTitle.textContent = "尚未识别";
+    this.resultSubtitle.textContent = "点击入口或“识别当前页”读取当前页面。";
+    this.evidenceStrip.textContent = "";
+    this.siteLink.hidden = true;
+    this.bangumiLink.hidden = true;
+    this.mangaSourceNote.hidden = true;
+    this.watchingOverviewSection.hidden = true;
+    this.resultListSection.hidden = true;
+    this.titleCandidateSection.hidden = true;
+    this.manualSearchSection.hidden = true;
+    this.batchSection.hidden = true;
+    this.recordSection.hidden = true;
+    this.diagnostics.hidden = true;
+    if (this.rescanButtonTextNode) {
+      this.rescanButtonTextNode.textContent = "识别当前页";
+    }
+    this.syncWatchingBackButton();
+  }
+
+  setWatchingOverviewPage(nextPage) {
+    const clamped = Math.max(0, Math.trunc(Number(nextPage) || 0));
+    if (clamped === this.watchingOverviewPage) {
+      return;
+    }
+    this.watchingOverviewPage = clamped;
+    this.renderWatchingOverviewList(this.watchingOverviewRecords);
+    this.watchingOverviewSection?.scrollIntoView?.({
+      block: "nearest",
+      behavior: "smooth",
+    });
+  }
+
+  renderWatchingOverviewPager(pageModel) {
+    if (!this.watchingOverviewPager) {
+      return;
+    }
+    this.watchingOverviewPager.hidden = !pageModel.showPagination;
+    if (!pageModel.showPagination) {
+      this.watchingPageNumbers.replaceChildren();
+      return;
+    }
+    this.watchingPagePrevButton.disabled = !pageModel.hasPrev;
+    this.watchingPageNextButton.disabled = !pageModel.hasNext;
+    const fragment = document.createDocumentFragment();
+    for (const token of pageModel.pageTokens) {
+      if (token === "ellipsis") {
+        fragment.append(
+          element("span", {
+            className: "scout-watching-page-ellipsis",
+            text: "…",
+            attrs: { "aria-hidden": "true" },
+          }),
+        );
+        continue;
+      }
+      const isCurrent = token === pageModel.currentPage;
+      fragment.append(
+        element("button", {
+          className: `scout-watching-page-num${isCurrent ? " is-active" : ""}`,
+          text: String(token + 1),
+          attrs: {
+            type: "button",
+            "aria-label": `第 ${token + 1} 页`,
+            ...(isCurrent ? { "aria-current": "page" } : {}),
+          },
+          on: {
+            click: () => this.setWatchingOverviewPage(token),
+          },
+        }),
+      );
+    }
+    this.watchingPageNumbers.replaceChildren(fragment);
+  }
+
+  renderWatchingOverviewList(records) {
+    const list = Array.isArray(records) ? records : [];
+    const watchingCount = filterWatchingShelfRecords(
+      list,
+      WATCHING_SHELF_FILTERS.WATCHING,
+    ).length;
+    const planCount = filterWatchingShelfRecords(
+      list,
+      WATCHING_SHELF_FILTERS.PLAN,
+    ).length;
+    const showFilters = watchingCount > 0 && planCount > 0;
+    if (!showFilters && this.watchingOverviewFilter !== WATCHING_SHELF_FILTERS.ALL) {
+      this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+      this.watchingOverviewPage = 0;
+    }
+    let filtered = showFilters
+      ? filterWatchingShelfRecords(list, this.watchingOverviewFilter)
+      : list;
+    if (filtered.length === 0 && list.length > 0) {
+      this.watchingOverviewFilter = WATCHING_SHELF_FILTERS.ALL;
+      this.watchingOverviewPage = 0;
+      filtered = list;
+    }
+
+    this.watchingOverviewCount.textContent = String(list.length);
+    this.watchingOverviewHeading.hidden = showFilters;
+    this.watchingFilterBar.hidden = !showFilters;
+    if (showFilters) {
+      const counts = {
+        [WATCHING_SHELF_FILTERS.ALL]: list.length,
+        [WATCHING_SHELF_FILTERS.WATCHING]: watchingCount,
+        [WATCHING_SHELF_FILTERS.PLAN]: planCount,
+      };
+      for (const [filterId, entry] of this.watchingFilterButtons.entries()) {
+        const selected = filterId === this.watchingOverviewFilter;
+        entry.button.classList.toggle("is-active", selected);
+        entry.button.setAttribute("aria-selected", String(selected));
+        entry.countEl.textContent = String(counts[filterId] ?? 0);
+      }
+    }
+
+    const pageModel = buildWatchingShelfPageModel(filtered, {
+      page: this.watchingOverviewPage,
+      pageSize: WATCHING_SHELF_PAGE_SIZE,
+    });
+    this.watchingOverviewPage = pageModel.currentPage;
+    if (pageModel.showPagination) {
+      this.watchingOverviewRange.textContent = `${pageModel.start}–${pageModel.end} / ${pageModel.totalItems}`;
+      this.watchingOverviewRange.hidden = false;
+    } else {
+      this.watchingOverviewRange.hidden = true;
+    }
+
+    const settings = this.settingsStore.get();
+    const canQuickComplete = Boolean(
+      this.githubRecords &&
+        typeof this.githubRecords.archiveWatchingRecord === "function" &&
+        this.githubRecordConfig(settings) &&
+        String(settings.github.token ?? "").trim(),
+    );
+    const anyCompleting = this.watchingCompletingIds.size > 0;
+
+    const fragment = document.createDocumentFragment();
+    for (const record of pageModel.items) {
+      const isPlanToWatch = record.watchedEpisode === 0;
+      const isEmptyEp = record.watchedEpisode === null;
+      const epText = formatWatchedEpisode(record.watchedEpisode);
+      const pill = element(
+        "span",
+        {
+          className: `scout-watching-pill${
+            isPlanToWatch
+              ? " is-plan-to-watch"
+              : isEmptyEp
+                ? " is-empty"
+                : ""
+          }`,
+        },
+        [
+          element("span", {
+            className: "scout-watching-pill-dot",
+            attrs: { "aria-hidden": "true" },
+          }),
+          element("span", { text: epText }),
+        ],
+      );
+      const metaNodes = [pill];
+      if (record.season?.label) {
+        metaNodes.push(
+          element("span", {
+            className: "scout-watching-meta-text",
+            text: record.season.label,
+          }),
+        );
+      }
+      if (hasNumericRating(record)) {
+        if (record.season?.label) {
+          metaNodes.push(
+            element("span", {
+              className: "scout-watching-meta-sep",
+              text: "·",
+              attrs: { "aria-hidden": "true" },
+            }),
+          );
+        }
+        metaNodes.push(
+          element("span", {
+            className: "scout-watching-rating",
+            text: `★ ${record.rating}`,
+          }),
+        );
+      }
+      const safeCover = normalizeCoverUrl(record.coverUrl);
+      const fallbackChar = [...record.title][0] || "番";
+      const thumb = element("div", {
+        className: `scout-watching-thumb${isPlanToWatch ? " is-plan-to-watch" : ""}`,
+      });
+      const renderFallback = () => {
+        thumb.replaceChildren(
+          element("span", {
+            className: "scout-watching-thumb-fallback",
+            text: fallbackChar,
+          }),
+        );
+      };
+      if (safeCover) {
+        const img = element("img", {
+          attrs: {
+            src: safeCover,
+            alt: "",
+            loading: "lazy",
+            decoding: "async",
+            referrerpolicy: "no-referrer",
+          },
+          on: { error: renderFallback },
+        });
+        thumb.append(img);
+      } else {
+        renderFallback();
+      }
+
+      const mainButton = element(
+        "button",
+        {
+          className: "scout-watching-item-main",
+          attrs: {
+            type: "button",
+            title: `点击查看或更新《${record.title}》`,
+          },
+          on: {
+            click: () => this.openWatchingShelfRecord(record),
+          },
+        },
+        [
+          thumb,
+          element("div", { className: "scout-watching-item-copy" }, [
+            element("span", {
+              className: "scout-watching-item-title",
+              text: record.title,
+            }),
+            element("div", { className: "scout-watching-item-meta" }, metaNodes),
+          ]),
+        ],
+      );
+
+      const copyButton = element(
+        "button",
+        {
+          className: "scout-watching-copy-btn",
+          attrs: {
+            type: "button",
+            title: `复制番剧名：${record.title}`,
+            "aria-label": `复制番剧名 ${record.title}`,
+          },
+          on: {
+            click: (event) => {
+              event.stopPropagation();
+              void this.copyWatchingTitle(record.title, copyButton);
+            },
+          },
+        },
+        [icon(Copy)],
+      );
+
+      const isCompleting = this.watchingCompletingIds.has(record.id);
+      const completeButton = canQuickComplete
+        ? element(
+            "button",
+            {
+              className: `scout-watching-complete-btn${isCompleting ? " is-loading" : ""}`,
+              attrs: {
+                type: "button",
+                title: isCompleting
+                  ? "正在标记为已看完…"
+                  : `直接标记《${record.title}》为已看完（移出正在追并加入已看完）`,
+                "aria-label": `标记 ${record.title} 为已看完`,
+                ...(anyCompleting ? { disabled: "" } : {}),
+              },
+              on: {
+                click: (event) => {
+                  event.stopPropagation();
+                  void this.completeWatchingShelfRecord(record);
+                },
+              },
+            },
+            [icon(isCompleting ? LoaderCircle : CircleCheck, isCompleting ? "scout-spin" : "")],
+          )
+        : null;
+
+      fragment.append(
+        element(
+          "div",
+          {
+            className: `scout-watching-item${isPlanToWatch ? " is-plan-to-watch" : ""}`,
+            attrs: { role: "listitem" },
+            on: {
+              click: (event) => {
+                if (event.target?.closest?.("button")) {
+                  return;
+                }
+                this.openWatchingShelfRecord(record);
+              },
+            },
+          },
+          [
+            mainButton,
+            element("div", { className: "scout-watching-item-actions" }, [
+              ...(completeButton ? [completeButton] : []),
+              copyButton,
+              icon(ChevronRight, "scout-watching-chevron"),
+            ]),
+          ],
+        ),
+      );
+    }
+    this.watchingOverviewList.replaceChildren(fragment);
+    this.renderWatchingOverviewPager(pageModel);
+
+    const pendingCandidate = this.findEligibleCachedDraft({
+      requirePendingContent: true,
+    });
+    if (pendingCandidate?.draft) {
+      const draftItem =
+        pendingCandidate.draft.selectedResult?.item ?? pendingCandidate.draft.item;
+      const draftTitle = itemDisplayTitle(draftItem) || "未命名作品";
+      this.watchingDraftTitleNode.textContent = draftTitle;
+      this.watchingDraftTitleNode.title = `未提交草稿：《${draftTitle}》`;
+      this.watchingOverviewFooter.hidden = false;
+    } else {
+      this.watchingOverviewFooter.hidden = true;
+    }
+  }
+
+  async copyWatchingTitle(title, triggerButton) {
+    const copied = await this.copyTextToClipboard(title);
+    if (!copied) {
+      this.showToast("复制失败，请检查剪贴板权限", { tone: "error" });
+      return;
+    }
+    if (triggerButton) {
+      triggerButton.classList.add("is-copied");
+      triggerButton.replaceChildren(icon(Check));
+      const priorTimer = this.watchingCopyTimers.get(triggerButton);
+      if (priorTimer) {
+        clearTimeout(priorTimer);
+      }
+      const timer = setTimeout(() => {
+        triggerButton.classList.remove("is-copied");
+        triggerButton.replaceChildren(icon(Copy));
+      }, 1600);
+      this.watchingCopyTimers.set(triggerButton, timer);
+    }
+    this.showToast(`已复制《${title}》`, { tone: "success", duration: 1800 });
+  }
+
+  async completeWatchingShelfRecord(record) {
+    if (!record?.id || this.watchingCompletingIds.size > 0 || !this.githubRecords) {
+      return;
+    }
+    const settings = this.settingsStore.get();
+    const writable =
+      this.githubRecordConfig(settings) &&
+      Boolean(String(settings.github.token ?? "").trim());
+    if (!writable) {
+      this.showToast("请先在扩展设置中配置 GitHub 仓库与 Token。", {
+        tone: "warning",
+      });
+      return;
+    }
+    const item = watchingRecordToItem(record);
+    const selectedResult = {
+      item,
+      confidence: 1,
+      matchedBy: ["watching-shelf"],
+    };
+    const title = itemDisplayTitle(item) || record.title || "未命名作品";
+    this.watchingCompletingIds.add(record.id);
+    if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+      this.renderWatchingOverviewList(this.watchingOverviewRecords);
+    }
+    this.showToast(`正在将《${title}》移出正在追并加入已看完…`, {
+      tone: "progress",
+      title: "标记为已看完",
+      duration: 0,
+    });
+    try {
+      const remote = await this.githubRecords.archiveWatchingRecord({
+        item,
+        selectedResult,
+        rating: hasNumericRating(record) ? Number(record.rating) : null,
+        review: String(record.review ?? ""),
+        watchingRecordId: record.id,
+        onProgress: (progress) => {
+          const message = String(progress?.message ?? "").trim();
+          const percent = Number(progress?.percent);
+          const percentLabel = Number.isFinite(percent) ? ` · ${percent}%` : "";
+          this.showToast(
+            `${message || `正在同步《${title}》`}${percentLabel}`,
+            {
+              tone: progress?.phase === "retry" ? "warning" : "progress",
+              title: progress?.phase === "retry" ? "正在自动重试" : "标记为已看完",
+              duration: 0,
+            },
+          );
+        },
+      });
+      this.watchingCompletingIds.delete(record.id);
+      this.personalRecordStore?.save(
+        item.id,
+        {
+          rating: remote.record?.rating ?? (hasNumericRating(record) ? Number(record.rating) : null),
+          review: remote.record?.review ?? String(record.review ?? ""),
+          mode: WATCH_MODES.ARCHIVED,
+          modeSource: "remote",
+          watchedEpisode: null,
+          remoteSource: WATCH_MODES.ARCHIVED,
+          syncedFromRemote: true,
+          updatedAt: remote.record?.updatedAt,
+        },
+        { preserveUpdatedAt: true },
+      );
+      this.recognitionCache?.clearItem(item.id);
+      if (remote.record?.id && remote.record.id !== item.id) {
+        this.recognitionCache?.clearItem(remote.record.id);
+      }
+      const syncedAt =
+        remote.record?.updatedAt || this.settingsStore.get().github.lastSyncedAt;
+      const updatedSettings = this.settingsStore.update({
+        github: {
+          ...this.settingsStore.get().github,
+          lastSyncedAt: syncedAt || new Date().toISOString(),
+        },
+      });
+      this.githubLastSyncedAt = updatedSettings.github.lastSyncedAt;
+      this.removeWatchingShelfRecord(remote.record?.id || record.id, item);
+      if (this.recordItem?.id && watchingRecordMatchesItem(record, this.recordItem.id, this.recordItem)) {
+        this.applyRemoteRecord(remote.record, WATCH_MODES.ARCHIVED);
+      }
+      const commitShort = remote.commit ? `（提交 ${String(remote.commit).slice(0, 7)}）` : "";
+      this.showToast(
+        `《${title}》已标记为已看完，已移出正在追并写入已看完档案${commitShort}。`,
+        {
+          tone: "success",
+          title: "已标记为已看完",
+        },
+      );
+    } catch (error) {
+      this.watchingCompletingIds.delete(record.id);
+      if (error instanceof DuplicateRecordError) {
+        this.openWatchingShelfRecord(record);
+        this.recordMode = WATCH_MODES.ARCHIVED;
+        this.recordModeSource = "manual";
+        this.syncRecordWatchState();
+        this.pendingGithubSave = {
+          item,
+          selectedResult,
+          aiResult: null,
+          rating: hasNumericRating(record) ? Number(record.rating) : null,
+          review: String(record.review ?? ""),
+          mode: WATCH_MODES.ARCHIVED,
+          watchedEpisode: null,
+          archiveFromWatching: true,
+          watchingRecordId: error.watchingRecordId || record.id,
+        };
+        this.renderDuplicateWarning(error);
+        this.setRecordStatus("发现已有档案记录 · 请选择替换评价或仍然添加", "warning");
+        this.showToast("已看完档案中存在同一番剧，请在下方选择替换评价或仍然添加。", {
+          tone: "warning",
+          title: "需要确认归档方式",
+          duration: 8000,
+        });
+        return;
+      }
+      if (this.watchingOverviewSection && !this.watchingOverviewSection.hidden) {
+        this.renderWatchingOverviewList(this.watchingOverviewRecords);
+      }
+      this.showToast(`标记《${title}》为已看完失败：${toErrorMessage(error)}`, {
+        tone: "error",
+        title: "归档失败",
+      });
+    }
+  }
+
+  openWatchingShelfRecord(record) {
+    const item = watchingRecordToItem(record);
+    const selectedResult = {
+      item,
+      confidence: 1,
+      matchedBy: ["watching-shelf"],
+    };
+    const matchingDraftEntry =
+      this.recognitionCache?.getLatest?.({
+        predicate: (entry) => {
+          if (this.isArchivedDraft(entry)) {
+            return false;
+          }
+          const entryItem = entry?.selectedResult?.item ?? entry?.item;
+          return watchingRecordMatchesItem(record, entryItem?.id, entryItem);
+        },
+      }) ?? null;
+    if (matchingDraftEntry?.pageUrl) {
+      this.recognitionDraftPageUrl = matchingDraftEntry.pageUrl;
+      this.recognitionDraftCrossPage =
+        matchingDraftEntry.pageUrl !== location.href;
+    } else {
+      this.recognitionDraftPageUrl = null;
+      this.recognitionDraftCrossPage = false;
+    }
+    this.pendingWatchingSeed = {
+      ...record,
+      itemId: item.id,
+      draft: matchingDraftEntry?.draft ?? null,
+    };
+    this.watchingOverviewSection.hidden = true;
+    this.setResult(
+      {
+        status: "matched",
+        best: selectedResult,
+        results: [selectedResult],
+        titleCandidates: [],
+        context: {},
+        diagnostics: [],
+      },
+      {
+        ignoreCachedSelection: true,
+        cachedDraft: null,
+        preserveDraftPageUrl: Boolean(matchingDraftEntry?.pageUrl),
+      },
+    );
+    this.candidateCollapsed = true;
+    this.resultListSection.hidden = true;
+    this.titleCandidateSection.hidden = true;
+    this.manualSearchSection.hidden = true;
+    this.batchSection.hidden = true;
+    this.recordSection.hidden = false;
+    this.syncWatchingBackButton();
+  }
+
+  showWatchingOverview(records, { loading = false } = {}) {
+    if (this.recordDirty && this.recordItem?.id) {
+      this.persistRecognitionDraft({ silent: true });
+    }
+    this.currentResult = null;
+    this.selectedResult = null;
+    this.recordItem = null;
+    this.recordRemoteRecord = null;
+    this.recordRemoteSource = null;
+    this.recordDirty = false;
+    this.autoRestoredDraft = false;
+    this.recognitionDraftPageUrl = null;
+    this.recognitionDraftCrossPage = false;
+    this.resetReviewLexicon({ close: true });
+    this.resetReviewAi({ close: true });
+    this.setSelectedCover(null);
+    this.resultBadge.textContent = loading ? "正在同步" : "正在追番";
+    this.resultBadge.dataset.tone = loading ? "none" : "watching";
+    this.resultTitle.textContent = "在追清单";
+    this.resultSubtitle.textContent = loading
+      ? "正在同步仓库中的追番列表…"
+      : "点条目更新进度，或直接识别当前页。";
+    this.evidenceStrip.textContent = "";
+    this.siteLink.hidden = true;
+    this.bangumiLink.hidden = true;
+    this.mangaSourceNote.hidden = true;
+    this.resultListSection.hidden = true;
+    this.titleCandidateSection.hidden = true;
+    this.manualSearchSection.hidden = true;
+    this.batchSection.hidden = true;
+    this.recordSection.hidden = true;
+    this.diagnostics.hidden = true;
+    this.watchingOverviewSection.hidden = false;
+    this.watchingOverviewStatus.hidden = !loading;
+    this.watchingOverviewList.hidden = loading;
+    this.watchingRefreshButton.disabled = loading;
+    this.watchingRefreshIcon.classList.toggle("scout-spin", loading);
+    if (!loading) {
+      this.renderWatchingOverviewList(records);
+    } else {
+      this.watchingOverviewHeading.hidden = false;
+      this.watchingFilterBar.hidden = true;
+      this.watchingOverviewCount.textContent = "…";
+      this.watchingOverviewRange.hidden = true;
+      this.watchingOverviewPager.hidden = true;
+      this.watchingOverviewFooter.hidden = true;
+    }
+    if (this.rescanButtonTextNode) {
+      this.rescanButtonTextNode.textContent = "识别当前页";
+    }
+    this.syncWatchingBackButton();
+  }
+
+  async refreshWatchingOverview({
+    force = false,
+    showFallbackIfEmpty = false,
+    preserveRestoredDraft = false,
+  } = {}) {
+    if (!this.githubRecords || typeof this.githubRecords.loadWatching !== "function") {
+      return [];
+    }
+    const repoContext = this.getWatchingRepoContext();
+    if (!repoContext) {
+      return [];
+    }
+    const requestId = ++this.watchingOverviewRequestId;
+    this.watchingOverviewLoading = true;
+    this.watchingRefreshButton.disabled = true;
+    this.watchingRefreshIcon.classList.toggle("scout-spin", true);
+    try {
+      const result = await this.githubRecords.loadWatching(repoContext.config, { force });
+      const normalized = this.writeWatchingShelfCache(result?.records ?? []);
+      if (requestId !== this.watchingOverviewRequestId) {
+        return normalized;
+      }
+      this.syncWatchingBackButton();
+      const keepPendingDraft =
+        preserveRestoredDraft ||
+        (this.autoRestoredDraft && this.hasCurrentPendingDraft());
+      const canReplaceCurrentView =
+        !this.currentResult ||
+        (this.autoRestoredDraft && !this.recordDirty && !keepPendingDraft);
+      if (canReplaceCurrentView && !this.busy) {
+        if (normalized.length > 0) {
+          this.showWatchingOverview(normalized);
+        } else if (showFallbackIfEmpty && !this.currentResult) {
+          this.watchingOverviewSection.hidden = true;
+          if (!this.restoreCachedRecognition({ requirePendingContent: true })) {
+            this.resetToIdleView();
+          }
+        }
+      }
+      return normalized;
+    } catch (error) {
+      if (requestId !== this.watchingOverviewRequestId) {
+        return this.watchingOverviewRecords;
+      }
+      if (force) {
+        this.showToast(`刷新在追列表失败：${toErrorMessage(error)}`, {
+          tone: "error",
+        });
+      }
+      if (!this.currentResult && !this.busy && showFallbackIfEmpty) {
+        if (this.watchingOverviewRecords.length > 0) {
+          this.showWatchingOverview(this.watchingOverviewRecords);
+        } else {
+          this.watchingOverviewSection.hidden = true;
+          if (!this.restoreCachedRecognition()) {
+            this.resetToIdleView();
+          }
+        }
+      }
+      return this.watchingOverviewRecords;
+    } finally {
+      if (requestId === this.watchingOverviewRequestId) {
+        this.watchingOverviewLoading = false;
+        this.watchingRefreshButton.disabled = false;
+        this.watchingRefreshIcon.classList.toggle("scout-spin", false);
+      }
+    }
+  }
+
+  prepareInitialPanelView() {
+    const cached = this.readWatchingShelfCache();
+    const hasRepo = Boolean(this.watchingShelfRepoKey());
+    this.watchingOverviewRecords = cached?.records ?? [];
+    const pendingDraft = this.findEligibleCachedDraft({
+      requirePendingContent: true,
+    });
+    if (pendingDraft) {
+      const pendingItemId =
+        pendingDraft.draft?.selectedResult?.item?.id ??
+        pendingDraft.draft?.item?.id ??
+        null;
+      const alreadyShowingSameDraft =
+        this.autoRestoredDraft &&
+        Boolean(this.currentResult) &&
+        this.watchingOverviewSection?.hidden !== false &&
+        Boolean(pendingItemId) &&
+        this.recordItem?.id === pendingItemId;
+      if (
+        alreadyShowingSameDraft ||
+        this.restoreCachedRecognition({ candidate: pendingDraft })
+      ) {
+        this.syncWatchingBackButton();
+        if (hasRepo && (!cached || !cached.fresh)) {
+          void this.refreshWatchingOverview({
+            force: false,
+            showFallbackIfEmpty: false,
+            preserveRestoredDraft: true,
+          });
+        }
+        return;
+      }
+    }
+    if (cached && cached.records.length > 0) {
+      this.showWatchingOverview(cached.records);
+      if (!cached.fresh) {
+        void this.refreshWatchingOverview({ force: false, showFallbackIfEmpty: true });
+      }
+      return;
+    }
+    if (hasRepo && (!cached || !cached.fresh)) {
+      this.showWatchingOverview([], { loading: true });
+      void this.refreshWatchingOverview({ force: false, showFallbackIfEmpty: true });
+      return;
+    }
+    this.watchingOverviewSection.hidden = true;
+    this.resetToIdleView();
+  }
+
   setBusy(busy, message = "正在识别") {
     this.busy = busy;
     this.rescanButton.disabled = busy;
@@ -2743,8 +4710,11 @@ export class ScoutPanel {
           : "识别当前页";
     }
     if (busy) {
+      this.watchingOverviewSection.hidden = true;
+      this.autoRestoredDraft = false;
       this.resultBadge.textContent = message;
       this.resultBadge.dataset.tone = "none";
+      this.syncWatchingBackButton();
     }
   }
 
@@ -2753,6 +4723,8 @@ export class ScoutPanel {
       this.recognitionDraftPageUrl = null;
       this.recognitionDraftCrossPage = false;
     }
+    this.autoRestoredDraft = Boolean(options.autoRestored);
+    this.watchingOverviewSection.hidden = true;
     this.currentResult = result;
     const cachedDraft = Object.hasOwn(options, "cachedDraft")
       ? options.cachedDraft
@@ -2801,9 +4773,6 @@ export class ScoutPanel {
     this.batchProgressRenderTimer = null;
     this.batchScanRequestId += 1;
     this.renderRecognitionResult(result);
-    if (this.recordItem?.id) {
-      this.persistRecognitionDraft({ silent: true });
-    }
     if (cachedSelection) {
       this.showToast(
         this.recognitionDraftCrossPage
@@ -2814,6 +4783,7 @@ export class ScoutPanel {
     if (this.rescanButtonTextNode) {
       this.rescanButtonTextNode.textContent = "重新识别";
     }
+    this.syncWatchingBackButton();
   }
 
   renderRecognitionResult(result) {
@@ -2850,14 +4820,21 @@ export class ScoutPanel {
     };
 
     this.resultTitle.textContent = title;
-    this.resultBadge.textContent = selected?.manualSelection
-      ? "已选定候选"
-      : statusLabels[result.status] ?? "识别完成";
-    this.resultBadge.dataset.tone = confidenceTone(confidence);
+    const isFromWatchingShelf = Boolean(
+      selected?.matchedBy?.includes("watching-shelf"),
+    );
+    this.resultBadge.textContent = isFromWatchingShelf
+      ? "正在追番"
+      : selected?.manualSelection
+        ? "已选定候选"
+        : statusLabels[result.status] ?? "识别完成";
+    this.resultBadge.dataset.tone = isFromWatchingShelf
+      ? "watching"
+      : confidenceTone(confidence);
 
     if (item) {
       const displayTitle = itemDisplayTitle(item);
-      const alternateNames = item.names
+      const alternateNames = (Array.isArray(item.names) ? item.names : [])
         .filter((name) => name !== displayTitle)
         .slice(0, 3);
       const metadata = [
@@ -3358,50 +5335,173 @@ export class ScoutPanel {
 
   seedRecordTotalEpisodes(item) {
     this.episodeLoadRequestId += 1;
+    this.pendingCatchUpToLatest = false;
     const direct = extractItemTotalEpisodes(item);
-    if (direct !== null) {
-      this.recordTotalEpisodes = direct;
-      this.recordTotalEpisodesSource = "index";
-      return;
-    }
+    const hasBangumi = Boolean(String(item?.sites?.bangumi ?? "").trim());
     const peeked = this.episodeCountResolver?.peek?.(item) ?? null;
     if (peeked) {
-      this.recordTotalEpisodes = peeked.totalEpisodes;
-      this.recordTotalEpisodesSource = peeked.source;
+      this.recordTotalEpisodes = peeked.totalEpisodes ?? direct;
+      this.recordTotalEpisodesSource =
+        peeked.source ?? (this.recordTotalEpisodes !== null ? "index" : hasBangumi ? "idle" : "none");
+      this.recordAiredEpisodes = sanitizeWatchedEpisode(peeked.airedEpisodes, null);
+      this.recordEpisodesCompleted = Boolean(peeked.isCompleted);
+      this.recordAiredEpisodesSource =
+        peeked.airedSource ?? (hasBangumi ? "idle" : "none");
       return;
     }
-    this.recordTotalEpisodes = null;
-    this.recordTotalEpisodesSource = item?.sites?.bangumi ? "idle" : "none";
+    this.recordTotalEpisodes = direct;
+    this.recordTotalEpisodesSource =
+      direct !== null ? "index" : hasBangumi ? "idle" : "none";
+    this.recordAiredEpisodes = null;
+    this.recordEpisodesCompleted = false;
+    this.recordAiredEpisodesSource = hasBangumi ? "idle" : "none";
+  }
+
+  isRecordItemEnded(item = this.recordItem) {
+    if (this.recordEpisodesCompleted || this.recordAiredEpisodesSource === "index-ended") {
+      return true;
+    }
+    const raw = String(item?.end ?? item?.season?.end ?? "").trim();
+    if (!raw) {
+      return false;
+    }
+    const endMs = Date.parse(raw);
+    return Number.isFinite(endMs) && endMs < Date.now();
+  }
+
+  getLatestEpisodeState() {
+    return resolveLatestWatchableEpisode({
+      airedEpisodes: this.recordAiredEpisodes,
+      totalEpisodes: this.recordTotalEpisodes,
+      isCompleted: this.recordEpisodesCompleted,
+      isEnded: this.isRecordItemEnded(),
+    });
+  }
+
+  applyCatchUpToLatest({ notifyUnavailable = false } = {}) {
+    if (
+      !this.recordItem ||
+      this.busy ||
+      this.recordSaving ||
+      this.recordMode !== WATCH_MODES.WATCHING
+    ) {
+      return;
+    }
+    const latest = this.getLatestEpisodeState();
+    if (latest.episode !== null) {
+      if (this.recordWatchedEpisode === latest.episode) {
+        this.syncRecordWatchState({ preserveInput: true });
+        this.syncRecordGithubState();
+        return;
+      }
+      this.selectWatchedEpisode(latest.episode);
+      return;
+    }
+    if (notifyUnavailable) {
+      if (latest.status === "unreleased") {
+        this.showToast("Bangumi 显示该番剧暂未开播。", { tone: "info" });
+      } else {
+        this.showToast("暂未获取到最新已播集数，请点击「选集」手动选择。", {
+          tone: "warning",
+        });
+      }
+    }
+    this.syncRecordWatchState({ preserveInput: true });
+    this.syncRecordGithubState();
+  }
+
+  catchUpToLatestEpisode() {
+    if (
+      !this.recordItem ||
+      this.busy ||
+      this.recordSaving ||
+      this.recordMode !== WATCH_MODES.WATCHING
+    ) {
+      return;
+    }
+    const latest = this.getLatestEpisodeState();
+    if (latest.episode !== null) {
+      this.applyCatchUpToLatest();
+      return;
+    }
+    if (latest.status === "unreleased") {
+      this.showToast("Bangumi 显示该番剧暂未开播。", { tone: "info" });
+      return;
+    }
+    const hasBangumi = Boolean(String(this.recordItem?.sites?.bangumi ?? "").trim());
+    if (
+      hasBangumi &&
+      (this.recordAiredEpisodesSource === "idle" ||
+        this.recordAiredEpisodesSource === "error")
+    ) {
+      this.pendingCatchUpToLatest = true;
+      this.ensureRecordTotalEpisodes(this.recordItem, { force: true });
+      return;
+    }
+    this.applyCatchUpToLatest({ notifyUnavailable: true });
   }
 
   ensureRecordTotalEpisodes(item, { force = false } = {}) {
     if (!item?.id || !this.episodeCountResolver) {
       return;
     }
-    if (!force && this.recordTotalEpisodesSource !== "idle") {
+    const hasBangumi = Boolean(String(item?.sites?.bangumi ?? "").trim());
+    const needsTotal = this.recordTotalEpisodesSource === "idle";
+    const needsAired = hasBangumi && this.recordAiredEpisodesSource === "idle";
+    if (!force && !needsTotal && !needsAired) {
       return;
     }
     const requestId = ++this.episodeLoadRequestId;
     const itemId = item.id;
-    this.recordTotalEpisodesSource = "loading";
+    if (needsTotal || (force && this.recordTotalEpisodes === null)) {
+      this.recordTotalEpisodesSource = "loading";
+    }
+    if (hasBangumi && (needsAired || force)) {
+      this.recordAiredEpisodesSource = "loading";
+    }
     this.renderEpisodePicker();
-    Promise.resolve(this.episodeCountResolver(item))
+    Promise.resolve(this.episodeCountResolver(item, { force }))
       .then((result) => {
         if (requestId !== this.episodeLoadRequestId || this.recordItem?.id !== itemId) {
           return;
         }
-        this.recordTotalEpisodes = result?.totalEpisodes ?? null;
-        this.recordTotalEpisodesSource = result?.source ?? "empty";
+        const resolvedTotal = result?.totalEpisodes ?? this.recordTotalEpisodes ?? null;
+        this.recordTotalEpisodes = resolvedTotal;
+        this.recordTotalEpisodesSource =
+          result?.source ?? (resolvedTotal !== null ? "index" : "empty");
+        this.recordAiredEpisodes = sanitizeWatchedEpisode(result?.airedEpisodes, null);
+        this.recordEpisodesCompleted = Boolean(result?.isCompleted);
+        this.recordAiredEpisodesSource =
+          result?.airedSource ?? (this.recordAiredEpisodes !== null ? "bangumi" : "empty");
         this.episodePickerPage = episodePageForValue(this.recordWatchedEpisode);
+        const shouldCatchUp = this.pendingCatchUpToLatest;
+        this.pendingCatchUpToLatest = false;
+        if (shouldCatchUp) {
+          this.applyCatchUpToLatest({ notifyUnavailable: true });
+          return;
+        }
         this.syncRecordWatchState({ preserveInput: true });
+        this.syncRecordGithubState();
       })
       .catch(() => {
         if (requestId !== this.episodeLoadRequestId || this.recordItem?.id !== itemId) {
           return;
         }
-        this.recordTotalEpisodes = null;
-        this.recordTotalEpisodesSource = "error";
-        this.renderEpisodePicker();
+        if (this.recordTotalEpisodes === null) {
+          this.recordTotalEpisodesSource = "error";
+        }
+        if (hasBangumi) {
+          this.recordAiredEpisodesSource = "error";
+        }
+        const shouldCatchUp = this.pendingCatchUpToLatest;
+        this.pendingCatchUpToLatest = false;
+        if (shouldCatchUp) {
+          this.showToast("暂未获取到最新已播集数，请点击「选集」手动选择。", {
+            tone: "warning",
+          });
+        }
+        this.syncRecordWatchState({ preserveInput: true });
+        this.syncRecordGithubState();
       });
   }
 
@@ -3413,7 +5513,9 @@ export class ScoutPanel {
     if (this.episodePickerOpen) {
       this.episodePickerPage = episodePageForValue(this.recordWatchedEpisode);
       this.ensureRecordTotalEpisodes(this.recordItem, {
-        force: this.recordTotalEpisodesSource === "error",
+        force:
+          this.recordTotalEpisodesSource === "error" ||
+          this.recordAiredEpisodesSource === "error",
       });
     }
     this.renderEpisodePicker();
@@ -3447,19 +5549,120 @@ export class ScoutPanel {
   }
 
   episodeSourceDescription(model) {
-    if (this.recordTotalEpisodesSource === "loading") {
-      return "正在从 Bangumi 获取总集数，当前也可直接翻页点选。";
+    const isLoading =
+      this.recordTotalEpisodesSource === "loading" ||
+      this.recordAiredEpisodesSource === "loading";
+    if (isLoading) {
+      return "正在从 Bangumi 获取集数与最新播映进度，当前也可直接翻页点选。";
+    }
+    const pageSuffix = model.showPagination ? `，共 ${model.totalPages} 页` : "";
+    const latest = this.getLatestEpisodeState();
+    const prefix =
+      this.recordTotalEpisodesSource === "index" &&
+      this.recordAiredEpisodesSource === "index-ended"
+        ? "索引"
+        : this.recordAiredEpisodesSource === "bangumi" ||
+            this.recordTotalEpisodesSource === "bangumi"
+          ? "Bangumi "
+          : this.recordTotalEpisodesSource === "index"
+            ? "索引"
+            : "";
+    if (latest.episode !== null && model.knownTotal) {
+      return latest.status === "completed" && latest.episode >= model.knownTotal
+        ? `${prefix}已完结，共 ${model.knownTotal} 集${pageSuffix}`
+        : `${prefix}已播 ${latest.episode} / 共 ${model.knownTotal} 集${pageSuffix}`;
+    }
+    if (latest.episode !== null) {
+      return `${prefix}已播至第 ${latest.episode} 集，总集数未知，可翻页点选或直接输入。`;
+    }
+    if (latest.status === "unreleased") {
+      return model.knownTotal
+        ? `${prefix}共 ${model.knownTotal} 集，暂未播出正片，可先记为待看。`
+        : "Bangumi 显示暂未播出正片，可先记为待看。";
+    }
+    if (this.recordTotalEpisodesSource === "error" || this.recordAiredEpisodesSource === "error") {
+      return model.knownTotal
+        ? `共 ${model.knownTotal} 集，暂未获取到最新已播集数，可点选或点「追至最新」重试。`
+        : "暂未获取到 Bangumi 播映进度，可翻页点选或直接输入。";
     }
     if (this.recordTotalEpisodesSource === "index" && model.knownTotal) {
-      return `索引共 ${model.knownTotal} 集${model.showPagination ? `，共 ${model.totalPages} 页` : ""}`;
+      return `索引共 ${model.knownTotal} 集${pageSuffix}`;
     }
     if (this.recordTotalEpisodesSource === "bangumi" && model.knownTotal) {
-      return `Bangumi 共 ${model.knownTotal} 集${model.showPagination ? `，共 ${model.totalPages} 页` : ""}`;
-    }
-    if (this.recordTotalEpisodesSource === "error") {
-      return "暂未获取到 Bangumi 总集数，可翻页点选或直接输入。";
+      return `Bangumi 共 ${model.knownTotal} 集${pageSuffix}`;
     }
     return "索引未包含总集数，可翻页点选或直接输入集数。";
+  }
+
+  syncEpisodeLatestButton(disabled) {
+    if (!this.episodeLatestButton || !this.episodeLatestLabel) {
+      return;
+    }
+    const selected = this.recordWatchedEpisode;
+    const isLoading = this.recordAiredEpisodesSource === "loading";
+    const latest = this.getLatestEpisodeState();
+    const hasBangumi = Boolean(String(this.recordItem?.sites?.bangumi ?? "").trim());
+    const canRetry =
+      hasBangumi &&
+      (this.recordAiredEpisodesSource === "error" ||
+        this.recordAiredEpisodesSource === "idle");
+
+    let label = "追至最新";
+    let ariaLabel = "追至最新已播集数";
+    let title = "一键设为最新已播集数";
+    let buttonDisabled = disabled;
+    let isCaughtUp = false;
+
+    if (isLoading) {
+      label = this.pendingCatchUpToLatest ? "查询中…" : "追至最新";
+      title = "正在从 Bangumi 获取最新已播集数…";
+      ariaLabel = title;
+      buttonDisabled = true;
+    } else if (latest.episode !== null) {
+      const targetText =
+        latest.status === "completed"
+          ? `第 ${latest.episode} 集（已完结）`
+          : `第 ${latest.episode} 集（最新已播）`;
+      if (selected !== null && selected >= latest.episode) {
+        label = "已最新";
+        isCaughtUp = true;
+        buttonDisabled = true;
+        ariaLabel = `已追至最新，${targetText}`;
+        title = `当前已追至${targetText}`;
+      } else {
+        label = "追至最新";
+        ariaLabel = `追至${targetText}`;
+        title = `一键设为${targetText}`;
+      }
+    } else if (latest.status === "unreleased") {
+      label = "暂未开播";
+      buttonDisabled = true;
+      ariaLabel = "Bangumi 显示暂未播出正片集数";
+      title = ariaLabel;
+    } else if (canRetry) {
+      label = "追至最新";
+      ariaLabel = "重新获取并追至最新已播集数";
+      title =
+        this.recordAiredEpisodesSource === "error"
+          ? "上次获取播映进度失败，点击重试并追至最新"
+          : "点击获取 Bangumi 最新已播集数";
+    } else {
+      label = "追至最新";
+      buttonDisabled = true;
+      ariaLabel = "暂未获取到最新已播集数，请手动选集";
+      title = ariaLabel;
+    }
+
+    const nextIconState = isCaughtUp ? "caught-up" : "latest";
+    if (this.episodeLatestIcon && this.episodeLatestIconState !== nextIconState) {
+      this.episodeLatestIcon.replaceChildren(icon(isCaughtUp ? Check : FastForward));
+      this.episodeLatestIconState = nextIconState;
+    }
+    this.episodeLatestLabel.textContent = label;
+    this.episodeLatestButton.classList.toggle("is-caught-up", isCaughtUp);
+    this.episodeLatestButton.disabled = buttonDisabled;
+    this.episodeLatestButton.setAttribute("aria-label", ariaLabel);
+    this.episodeLatestButton.title = title;
   }
 
   renderEpisodePicker() {
@@ -3470,17 +5673,16 @@ export class ScoutPanel {
     const isOpen = isWatching && this.episodePickerOpen;
     const disabled = !this.recordItem?.id || !this.personalRecordStore || this.recordSaving;
     const selected = this.recordWatchedEpisode;
-    const isPlanToWatch = selected === 0;
+    const isPlanToWatch = isWatching
+      ? selected === 0
+      : sanitizeWatchedEpisode(
+          this.recordRemoteRecord?.record?.watchedEpisode ?? selected,
+          null,
+        ) === 0;
     this.episodeRow.classList.toggle("is-picker-open", isOpen);
     this.episodeRow.classList.toggle("is-plan-to-watch", isPlanToWatch);
     this.episodeValue.classList.toggle("is-plan-to-watch", isPlanToWatch);
-    if (this.episodeIncLabel) {
-      this.episodeIncLabel.textContent = isPlanToWatch ? "开看第 1 集" : "1 集";
-      this.episodeIncButton.setAttribute(
-        "aria-label",
-        isPlanToWatch ? "开始看第 1 集" : "增加一集",
-      );
-    }
+    this.syncEpisodeLatestButton(disabled);
     this.episodePicker.hidden = !isOpen;
     this.episodePickerToggleButton.setAttribute(
       "aria-expanded",
@@ -3504,6 +5706,7 @@ export class ScoutPanel {
     this.episodeZeroButton.classList.toggle("is-selected", isPlanToWatch);
     this.episodeZeroButton.disabled = disabled;
 
+    const latest = this.getLatestEpisodeState();
     const fragment = document.createDocumentFragment();
     for (const ep of model.episodes) {
       const isSelected = selected === ep;
@@ -3511,16 +5714,30 @@ export class ScoutPanel {
       const tile = document.createElement("button");
       tile.type = "button";
       tile.className = "scout-episode-tile";
+      const isUnaired =
+        (latest.episode !== null &&
+          latest.status === "aired" &&
+          ep > latest.episode) ||
+        latest.status === "unreleased";
       if (isSelected) {
         tile.classList.add("is-selected");
       } else if (isWatched) {
         tile.classList.add("is-watched");
       }
+      if (isUnaired) {
+        tile.classList.add("is-unaired");
+        tile.title = "暂未播出";
+      } else if (latest.episode !== null && ep === latest.episode && latest.status === "aired") {
+        tile.title = "最新已播";
+      }
       tile.textContent = String(ep);
       tile.dataset.episode = String(ep);
       tile.disabled = disabled;
       tile.setAttribute("aria-pressed", isSelected ? "true" : "false");
-      tile.setAttribute("aria-label", `第 ${ep} 集`);
+      tile.setAttribute(
+        "aria-label",
+        isUnaired ? `第 ${ep} 集（暂未播出）` : `第 ${ep} 集`,
+      );
       tile.addEventListener("click", () => this.selectWatchedEpisode(ep));
       fragment.append(tile);
     }
@@ -3601,18 +5818,6 @@ export class ScoutPanel {
     this.scheduleRecognitionDraftSave();
   }
 
-  async quickArchiveWatchingRecord() {
-    if (!this.recordItem?.id || this.busy || this.recordSaving) {
-      return;
-    }
-    this.recordMode = WATCH_MODES.ARCHIVED;
-    this.recordModeSource = "manual";
-    this.clearDuplicateWarning();
-    this.syncRecordWatchState();
-    this.syncRecordGithubState();
-    await this.savePersonalRecord({ forceArchive: true });
-  }
-
   syncRecordWatchState(options = {}) {
     if (!this.modeArchivedButton || !this.modeWatchingButton) {
       return;
@@ -3657,29 +5862,47 @@ export class ScoutPanel {
       this.recordModeHint.dataset.tone = "auto";
     }
 
-    const showBanner = Boolean(this.recordItem?.id && knownWatching);
-    this.watchingBanner.hidden = !showBanner;
-    if (showBanner) {
-      const episode =
-        this.recordRemoteRecord?.record?.watchedEpisode ??
-        this.recordWatchedEpisode;
-      const sanitizedEpisode = sanitizeWatchedEpisode(episode, null);
-      const isPlanToWatchBanner = sanitizedEpisode === 0;
-      const prefix = this.recordRemoteRecord ? "当前正在追" : "缓存显示正在追";
-      this.watchingBanner.classList.toggle("is-plan-to-watch", isPlanToWatchBanner);
-      this.watchingBannerText.textContent =
-        sanitizedEpisode !== null
-          ? `${prefix} · ${formatWatchedEpisode(sanitizedEpisode)}`
-          : prefix;
+    const showEpisodeRow = Boolean(this.recordItem?.id && (isWatching || knownWatching));
+    const savedWatchingEpisode = sanitizeWatchedEpisode(
+      this.recordRemoteRecord?.record?.watchedEpisode,
+      null,
+    );
+    const hasBangumi = Boolean(String(this.recordItem?.sites?.bangumi ?? "").trim());
+    this.episodeRow.hidden = !showEpisodeRow;
+    this.episodeRow.classList.toggle("is-known-watching", Boolean(knownWatching));
+    this.episodeRow.classList.toggle(
+      "is-readonly-summary",
+      Boolean(knownWatching && !isWatching),
+    );
+    this.episodeControls.hidden = !isWatching;
+    if (this.episodeRowLabel) {
+      this.episodeRowLabel.textContent = knownWatching
+        ? this.recordRemoteRecord
+          ? "当前正在追"
+          : "缓存正在追"
+        : "追番进度";
     }
-
-    this.episodeRow.hidden = !isWatching;
     if (!isWatching) {
       this.episodePickerOpen = false;
-    } else if (this.recordItem?.id && this.recordTotalEpisodesSource === "idle") {
+      this.pendingCatchUpToLatest = false;
+    } else if (
+      this.recordItem?.id &&
+      (this.recordTotalEpisodesSource === "idle" ||
+        (hasBangumi && this.recordAiredEpisodesSource === "idle"))
+    ) {
       this.ensureRecordTotalEpisodes(this.recordItem);
     }
-    if (!options.preserveInput) {
+
+    let displayedEpisode = this.recordWatchedEpisode;
+    let inputValid = true;
+    if (!isWatching && knownWatching) {
+      const summaryEpisode = savedWatchingEpisode ?? this.recordWatchedEpisode;
+      this.episodeValue.textContent = formatWatchedEpisodeProgress(
+        summaryEpisode,
+        this.recordTotalEpisodes,
+      );
+      this.episodeInput.removeAttribute("aria-invalid");
+    } else if (!options.preserveInput) {
       this.episodeInput.value =
         this.recordWatchedEpisode === null
           ? ""
@@ -3692,16 +5915,47 @@ export class ScoutPanel {
     } else {
       try {
         const parsed = parseWatchedEpisodeInput(this.episodeInput.value);
+        displayedEpisode = parsed;
         this.episodeValue.textContent = formatWatchedEpisodeProgress(
           parsed,
           this.recordTotalEpisodes,
         );
         this.episodeInput.removeAttribute("aria-invalid");
       } catch {
+        inputValid = false;
         this.episodeValue.textContent = `请输入 0-${MAX_WATCHED_EPISODE} 整数`;
         this.episodeInput.setAttribute("aria-invalid", "true");
       }
     }
+
+    if (this.episodeSubHint) {
+      const subParts = [];
+      if (isWatching) {
+        const latest = this.getLatestEpisodeState();
+        if (latest.episode !== null) {
+          if (latest.status === "completed") {
+            subParts.push(
+              this.recordAiredEpisodesSource === "index-ended" ? "索引已完结" : "已完结",
+            );
+          } else {
+            subParts.push(`已播第 ${latest.episode} 集`);
+          }
+        } else if (latest.status === "unreleased") {
+          subParts.push("暂未开播");
+        }
+        if (
+          knownWatching &&
+          savedWatchingEpisode !== null &&
+          inputValid &&
+          displayedEpisode !== savedWatchingEpisode
+        ) {
+          subParts.push(`原${formatWatchedEpisode(savedWatchingEpisode)}`);
+        }
+      }
+      this.episodeSubHint.textContent = subParts.join(" · ");
+      this.episodeSubHint.hidden = subParts.length === 0;
+    }
+
     this.renderEpisodePicker();
   }
 
@@ -3752,12 +6006,16 @@ export class ScoutPanel {
     this.draftSaveTimer = null;
     this.personalRecordStore?.remove(item.id);
     this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+    this.recognitionCache?.clearItem(item.id);
     this.recognitionDraftPageUrl = null;
     this.recognitionDraftCrossPage = false;
     this.recordRating = null;
     this.recordWatchedEpisode = null;
+    this.pendingCatchUpToLatest = false;
     this.reviewInput.value = "";
+    this.reviewAiUndoValue = null;
     this.renderRecordReview();
+    this.renderReviewAi();
     this.recordDirty = false;
     if (this.recordRemoteRecord) {
       const source = normalizeWatchMode(
@@ -3793,16 +6051,20 @@ export class ScoutPanel {
       return;
     }
     this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+    this.recognitionCache?.clearItem(item.id);
     this.recognitionDraftPageUrl = null;
     this.recognitionDraftCrossPage = false;
     this.recordRemoteRecord = null;
     this.recordRemoteSource = null;
     this.recordRating = null;
     this.recordWatchedEpisode = null;
+    this.pendingCatchUpToLatest = false;
     this.episodePickerOpen = false;
     this.episodePickerPage = 0;
     this.reviewInput.value = "";
+    this.reviewAiUndoValue = null;
     this.renderRecordReview();
+    this.renderReviewAi();
     this.recordDirty = false;
     this.recordMode = this.recordInferredMode;
     this.recordModeSource = "auto";
@@ -3825,10 +6087,12 @@ export class ScoutPanel {
     this.clearDeleteArchivedConfirm();
     this.setRecordStatus("正在缓存本机草稿", "progress");
     this.syncRecordRating();
+    this.syncReviewAiCachePreview();
     this.scheduleRecognitionDraftSave();
   }
 
   enterRecordFocusMode() {
+    this.autoRestoredDraft = false;
     if (this.candidateCollapsed || !this.recordItem?.id) {
       return;
     }
@@ -3840,18 +6104,45 @@ export class ScoutPanel {
     this.recordSection.hidden = false;
   }
 
-  enterRecordReviewEdit() {
+  captureReviewSelection() {
+    if (!this.reviewInput || this.reviewInput.hidden) {
+      return;
+    }
+    const start = this.reviewInput.selectionStart;
+    const end = this.reviewInput.selectionEnd;
+    if (Number.isInteger(start) && Number.isInteger(end)) {
+      this.reviewSelectionRange = { start, end };
+    }
+  }
+
+  enterRecordReviewEdit({ preserveSelection = false, range = null } = {}) {
     if (this.reviewInput.disabled || !this.recordItem) {
       return;
     }
+    const wasHidden = this.reviewInput.hidden;
     this.reviewDisplay.hidden = true;
     this.reviewInput.hidden = false;
-    this.reviewInput.focus();
-    const end = this.reviewInput.value.length;
-    this.reviewInput.setSelectionRange?.(end, end);
+    if (this.shadow?.activeElement !== this.reviewInput) {
+      this.reviewInput.focus({ preventScroll: true });
+    }
+    if (range && Number.isInteger(range.start)) {
+      this.reviewInput.setSelectionRange?.(
+        range.start,
+        Number.isInteger(range.end) ? range.end : range.start,
+      );
+    } else if (wasHidden || !preserveSelection) {
+      const end = this.reviewInput.value.length;
+      this.reviewInput.setSelectionRange?.(end, end);
+    }
+    this.captureReviewSelection();
   }
 
   renderRecordReview() {
+    if ((this.reviewLexiconOpen || this.reviewAiOpen) && this.recordItem && !this.reviewInput.disabled) {
+      this.reviewDisplay.hidden = true;
+      this.reviewInput.hidden = false;
+      return;
+    }
     const text = this.reviewInput.value.trim();
     if (!text) {
       this.reviewDisplay.hidden = true;
@@ -3861,6 +6152,1308 @@ export class ScoutPanel {
     this.reviewDisplayText.textContent = text;
     this.reviewInput.hidden = true;
     this.reviewDisplay.hidden = false;
+  }
+
+  getReviewLexiconContext(item) {
+    if (!item?.id) {
+      return {
+        fallbackSummary: "",
+        bilibiliActorsText: "",
+        bilibiliStaffText: "",
+        extraTitles: [],
+      };
+    }
+    const matchesSelected = this.selectedResult?.item?.id === item.id;
+    const matchesCurrent = this.currentResult?.best?.item?.id === item.id;
+    const bilibiliMeta =
+      (matchesSelected ? this.selectedResult?.bilibiliMetadata : null) ??
+      (matchesCurrent ? this.currentResult?.bilibiliMetadata : null);
+    const fallbackSummary =
+      bilibiliMeta?.summary ||
+      (matchesCurrent ? this.currentResult?.context?.summary : "") ||
+      "";
+    return {
+      fallbackSummary,
+      bilibiliActorsText: bilibiliMeta?.actors ?? "",
+      bilibiliStaffText: bilibiliMeta?.staff ?? "",
+      extraTitles: Array.isArray(bilibiliMeta?.names) ? bilibiliMeta.names : [],
+    };
+  }
+
+  getReviewLexiconSummary() {
+    const fromData = cleanLexiconSummary(this.reviewLexiconData?.summary);
+    if (fromData) {
+      return fromData;
+    }
+    return cleanLexiconSummary(
+      this.getReviewLexiconContext(this.recordItem).fallbackSummary,
+    );
+  }
+
+  getReviewLexiconCategoryEntries(category) {
+    if (category === "dimensions") {
+      return DEFAULT_REVIEW_DIMENSIONS.map((text) => ({ text }));
+    }
+    const list = this.reviewLexiconData?.[category];
+    return Array.isArray(list) ? list : [];
+  }
+
+  resetReviewLexicon({ close = false } = {}) {
+    this.reviewLexiconRequestId += 1;
+    this.reviewLexiconLoading = false;
+    this.reviewLexiconError = false;
+    this.reviewLexiconPartial = false;
+    this.reviewLexiconItemId = null;
+    this.reviewLexiconData = null;
+    this.reviewLexiconFilter = "";
+    this.reviewLexiconExpanded.clear();
+    this.reviewSelectionRange = null;
+    if (this.reviewLexiconFilterInput) {
+      this.reviewLexiconFilterInput.value = "";
+    }
+    if (close) {
+      this.reviewLexiconOpen = false;
+    }
+    this.renderReviewLexicon();
+  }
+
+  toggleReviewLexicon(forceOpen) {
+    if (!this.recordItem && forceOpen !== false) {
+      return;
+    }
+    const nextOpen =
+      typeof forceOpen === "boolean" ? forceOpen : !this.reviewLexiconOpen;
+    this.reviewLexiconOpen = nextOpen;
+    if (nextOpen) {
+      if (this.reviewAiOpen) {
+        this.reviewAiOpen = false;
+        this.renderReviewAi();
+      }
+      if (this.recordItem && !this.reviewInput.disabled) {
+        this.reviewDisplay.hidden = true;
+        this.reviewInput.hidden = false;
+      }
+      const needsLoad =
+        this.recordItem?.id !== this.reviewLexiconItemId ||
+        (!this.reviewLexiconData && !this.reviewLexiconLoading && this.reviewLexiconError);
+      if (needsLoad) {
+        this.loadReviewLexicon();
+      } else {
+        this.renderReviewLexicon();
+      }
+      return;
+    }
+    this.renderReviewLexicon();
+    if (this.shadow?.activeElement !== this.reviewInput) {
+      this.renderRecordReview();
+    }
+  }
+
+  async loadReviewLexicon({ force = false } = {}) {
+    const item = this.recordItem;
+    if (!item?.id || !this.reviewLexiconResolver) {
+      this.reviewLexiconLoading = false;
+      this.reviewLexiconItemId = item?.id ?? null;
+      this.reviewLexiconData = null;
+      this.renderReviewLexicon();
+      return;
+    }
+    const requestId = ++this.reviewLexiconRequestId;
+    this.reviewLexiconItemId = item.id;
+    this.reviewLexiconLoading = true;
+    this.reviewLexiconError = false;
+    if (force) {
+      this.reviewLexiconPartial = false;
+    }
+    this.renderReviewLexicon();
+    const context = this.getReviewLexiconContext(item);
+    try {
+      const result = await this.reviewLexiconResolver(item, {
+        ...context,
+        force,
+      });
+      if (
+        requestId !== this.reviewLexiconRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      this.reviewLexiconLoading = false;
+      this.reviewLexiconData = result?.info ?? null;
+      this.reviewLexiconPartial = Boolean(result?.partial);
+      this.reviewLexiconError = Boolean(result?.failed);
+      this.renderReviewLexicon();
+    } catch {
+      if (
+        requestId !== this.reviewLexiconRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      this.reviewLexiconLoading = false;
+      this.reviewLexiconPartial = false;
+      this.reviewLexiconError = true;
+      this.renderReviewLexicon();
+    }
+  }
+
+  flashReviewLexiconChip(chip, className) {
+    const previous = this.reviewLexiconFlashTimers.get(chip);
+    if (previous) {
+      clearTimeout(previous);
+    }
+    chip.classList.remove("is-inserted", "is-copied");
+    chip.classList.add(className);
+    const timer = setTimeout(() => {
+      chip.classList.remove(className);
+      this.reviewLexiconFlashTimers.delete(chip);
+    }, 520);
+    this.reviewLexiconFlashTimers.set(chip, timer);
+  }
+
+  async handleReviewLexiconChipClick(event, word, chip) {
+    if (event.altKey) {
+      const copied = await this.copyTextToClipboard(word);
+      if (copied) {
+        this.flashReviewLexiconChip(chip, "is-copied");
+        this.showToast(`已复制「${word}」`);
+      } else {
+        this.showToast("复制失败，请稍后重试", { tone: "error" });
+      }
+      return;
+    }
+    if (!this.recordItem || this.reviewInput.disabled) {
+      return;
+    }
+    const isFocused = this.shadow?.activeElement === this.reviewInput;
+    const range = isFocused
+      ? {
+          start: this.reviewInput.selectionStart,
+          end: this.reviewInput.selectionEnd,
+        }
+      : this.reviewSelectionRange;
+    const next = insertLexiconTerm(this.reviewInput.value, word, range);
+    this.reviewInput.value = next.value;
+    this.reviewSelectionRange = { start: next.cursor, end: next.cursor };
+    this.enterRecordReviewEdit({ range: this.reviewSelectionRange });
+    this.enterRecordFocusMode();
+    this.recordDirty = true;
+    this.clearDuplicateWarning();
+    this.clearDeleteArchivedConfirm();
+    this.setRecordStatus("正在缓存本机草稿", "progress");
+    this.scheduleRecognitionDraftSave();
+    this.flashReviewLexiconChip(chip, "is-inserted");
+  }
+
+  async handleCopyReviewSummary(copyButton) {
+    const summary = this.getReviewLexiconSummary();
+    if (!summary) {
+      return;
+    }
+    const copied = await this.copyTextToClipboard(summary);
+    if (!copied) {
+      this.showToast("复制简介失败，请稍后重试", { tone: "error" });
+      return;
+    }
+    this.showToast("已复制作品简介");
+    const previous = this.reviewLexiconFlashTimers.get(copyButton);
+    if (previous) {
+      clearTimeout(previous);
+    }
+    copyButton.classList.add("is-copied");
+    const labelNode = copyButton.querySelector("span");
+    if (labelNode) {
+      labelNode.textContent = "已复制";
+    }
+    const timer = setTimeout(() => {
+      copyButton.classList.remove("is-copied");
+      if (labelNode) {
+        labelNode.textContent = "复制简介";
+      }
+      this.reviewLexiconFlashTimers.delete(copyButton);
+    }, 1200);
+    this.reviewLexiconFlashTimers.set(copyButton, timer);
+  }
+
+  buildReviewLexiconChip(entry, category) {
+    const chip = element("button", {
+      className: "scout-lexicon-chip",
+      text: entry.text,
+      dataset: { category },
+      attrs: {
+        type: "button",
+        title: formatLexiconEntryTooltip(entry, category),
+      },
+      on: {
+        mousedown: (event) => {
+          this.captureReviewSelection();
+          event.preventDefault();
+        },
+        click: (event) => {
+          this.handleReviewLexiconChipClick(event, entry.text, chip);
+        },
+      },
+    });
+    return chip;
+  }
+
+  renderReviewLexicon() {
+    if (!this.reviewLexiconPanel || !this.reviewLexiconToggle) {
+      return;
+    }
+    const isOpen = Boolean(this.reviewLexiconOpen && this.recordItem);
+    this.reviewLexiconToggle.classList.toggle("is-open", isOpen);
+    this.reviewLexiconToggle.setAttribute(
+      "aria-expanded",
+      isOpen ? "true" : "false",
+    );
+    this.reviewLexiconPanel.hidden = !isOpen;
+    if (!isOpen) {
+      return;
+    }
+
+    for (const category of LEXICON_CATEGORIES) {
+      const ref = this.reviewLexiconTabButtons.get(category.id);
+      if (!ref) {
+        continue;
+      }
+      const active = this.reviewLexiconTab === category.id;
+      ref.button.classList.toggle("is-active", active);
+      ref.button.setAttribute("aria-selected", active ? "true" : "false");
+      if (
+        category.id === "characters" ||
+        category.id === "actors" ||
+        category.id === "staff" ||
+        category.id === "tags"
+      ) {
+        const count = this.getReviewLexiconCategoryEntries(category.id).length;
+        ref.countNode.textContent = count > 0 ? String(count) : "";
+        ref.countNode.hidden = count === 0;
+      } else {
+        ref.countNode.hidden = true;
+      }
+    }
+
+    const isSummaryTab = this.reviewLexiconTab === "summary";
+    this.reviewLexiconToolbar.hidden = isSummaryTab;
+    this.reviewLexiconHint.hidden = isSummaryTab;
+    this.reviewLexiconRefreshButton.disabled = this.reviewLexiconLoading;
+    this.reviewLexiconRefreshButton.classList.toggle(
+      "is-spinning",
+      this.reviewLexiconLoading,
+    );
+
+    const hasBangumiId = Boolean(this.recordItem?.sites?.bangumi);
+    let statusText = "";
+    let statusTone = "";
+    if (this.reviewLexiconLoading) {
+      statusText = "正在加载角色、声优与制作词条…";
+    } else if (this.reviewLexiconError) {
+      statusText = "Bangumi 词条加载失败，可点右侧刷新重试，常用维度仍可直接使用。";
+      statusTone = "error";
+    } else if (this.reviewLexiconPartial) {
+      statusText = "部分 Bangumi 分类拉取超时，已先展示可用词条，稍后可刷新补全。";
+      statusTone = "warn";
+    } else if (!hasBangumiId) {
+      statusText = "当前条目暂无 Bangumi 映射，仅展示页面简介/演职员与常用维度。";
+    }
+    this.reviewLexiconStatus.textContent = statusText;
+    this.reviewLexiconStatus.dataset.tone = statusTone;
+    this.reviewLexiconStatus.hidden = !statusText;
+
+    this.reviewLexiconBody.textContent = "";
+
+    if (isSummaryTab) {
+      const summary = this.getReviewLexiconSummary();
+      if (summary) {
+        this.reviewLexiconBody.append(
+          element("div", {
+            className: "scout-lexicon-summary",
+            text: summary,
+          }),
+        );
+      } else {
+        this.reviewLexiconBody.append(
+          element("div", {
+            className: "scout-lexicon-empty",
+            text: this.reviewLexiconLoading
+              ? "正在加载作品简介…"
+              : "暂未获取到这部作品的简介。",
+          }),
+        );
+      }
+      const copySummaryButton = element(
+        "button",
+        {
+          className: "scout-lexicon-copy-btn",
+          disabled: !summary,
+          attrs: { type: "button" },
+          on: {
+            click: () => this.handleCopyReviewSummary(copySummaryButton),
+          },
+        },
+        [icon(Copy), element("span", { text: "复制简介" })],
+      );
+      const summaryRefresh = iconButton(
+        "刷新词盘数据",
+        RefreshCw,
+        () => this.loadReviewLexicon({ force: true }),
+        "scout-lexicon-refresh",
+      );
+      summaryRefresh.disabled = this.reviewLexiconLoading;
+      summaryRefresh.classList.toggle("is-spinning", this.reviewLexiconLoading);
+      this.reviewLexiconBody.append(
+        element("div", { className: "scout-lexicon-summary-footer" }, [
+          summaryRefresh,
+          copySummaryButton,
+        ]),
+      );
+      return;
+    }
+
+    const query = this.reviewLexiconFilter.trim();
+    const chipWrap = element("div", { className: "scout-lexicon-chips" });
+
+    if (this.reviewLexiconTab === "all") {
+      const orderedCategories = [
+        "characters",
+        "actors",
+        "staff",
+        "tags",
+        "dimensions",
+      ];
+      let totalRendered = 0;
+      for (const category of orderedCategories) {
+        const sourceEntries = this.getReviewLexiconCategoryEntries(category);
+        const filtered = query
+          ? sourceEntries.filter((entry) => matchesLexiconFilter(entry, query))
+          : sourceEntries.slice(0, ALL_TAB_LIMITS[category]);
+        for (const entry of filtered) {
+          chipWrap.append(this.buildReviewLexiconChip(entry, category));
+          totalRendered += 1;
+        }
+      }
+      if (totalRendered === 0) {
+        this.reviewLexiconBody.append(
+          element("div", {
+            className: "scout-lexicon-empty",
+            text: query ? "没有匹配的词条。" : "暂无可展示词条。",
+          }),
+        );
+        return;
+      }
+      this.reviewLexiconBody.append(chipWrap);
+      return;
+    }
+
+    const category = this.reviewLexiconTab;
+    const entries = this.getReviewLexiconCategoryEntries(category).filter(
+      (entry) => matchesLexiconFilter(entry, query),
+    );
+    if (entries.length === 0) {
+      this.reviewLexiconBody.append(
+        element("div", {
+          className: "scout-lexicon-empty",
+          text:
+            this.reviewLexiconLoading && category !== "dimensions"
+              ? "正在加载词条…"
+              : query
+                ? "没有匹配的词条。"
+                : "暂无可展示词条。",
+        }),
+      );
+      return;
+    }
+
+    const isExpanded = Boolean(query) || this.reviewLexiconExpanded.has(category);
+    const visibleEntries = isExpanded
+      ? entries
+      : entries.slice(0, CATEGORY_INITIAL_LIMIT);
+    for (const entry of visibleEntries) {
+      chipWrap.append(this.buildReviewLexiconChip(entry, category));
+    }
+    this.reviewLexiconBody.append(chipWrap);
+
+    if (!query && entries.length > CATEGORY_INITIAL_LIMIT) {
+      const toggleMore = element("button", {
+        className: "scout-lexicon-more",
+        text: isExpanded ? "收起部分词条" : `展开全部 (${entries.length})`,
+        attrs: { type: "button" },
+        on: {
+          click: () => {
+            if (isExpanded) {
+              this.reviewLexiconExpanded.delete(category);
+            } else {
+              this.reviewLexiconExpanded.add(category);
+            }
+            this.renderReviewLexicon();
+          },
+        },
+      });
+      this.reviewLexiconBody.append(toggleMore);
+    }
+  }
+
+  getAiReviewConfig(settings = this.settingsStore.get()) {
+    return normalizeAiReviewConfig(settings?.aiReview);
+  }
+
+  isCurrentPageMatchingRecordItem(item) {
+    if (!item?.id || this.currentResult?.best?.item?.id !== item.id) {
+      return false;
+    }
+    const resultUrl = String(this.currentResult?.context?.url ?? "").split("#")[0];
+    if (!resultUrl || typeof location === "undefined") {
+      return true;
+    }
+    return resultUrl === String(location.href ?? "").split("#")[0];
+  }
+
+  getCurrentPageContextForItem(
+    item,
+    {
+      captureLivePage = false,
+      includeComments = false,
+      includePageText = false,
+      maxPageContextChars = DEFAULT_AI_REVIEW_CONFIG.maxPageContextChars,
+    } = {},
+  ) {
+    if (!item?.id || this.currentResult?.best?.item?.id !== item.id) {
+      return { comments: [], pageText: "", matchesPage: false };
+    }
+    const matchesLivePage = this.isCurrentPageMatchingRecordItem(item);
+    const storedComments = Array.isArray(this.currentResult?.context?.comments)
+      ? this.currentResult.context.comments
+      : [];
+    let comments = [];
+    if (includeComments) {
+      const liveComments =
+        captureLivePage && matchesLivePage
+          ? collectLivePageComments({ limit: 40 })
+          : [];
+      comments = [...liveComments, ...storedComments];
+    }
+    let pageText = "";
+    if (includePageText) {
+      if (captureLivePage && matchesLivePage) {
+        pageText = collectCleanedPageText(maxPageContextChars * 2);
+      }
+      if (!pageText && this.currentResult?.context?.excerpt) {
+        pageText = cleanPageText(
+          this.currentResult.context.excerpt,
+          maxPageContextChars * 2,
+        );
+      }
+    }
+    return { comments, pageText, matchesPage: matchesLivePage };
+  }
+
+  buildCurrentReviewAiSnapshot(item, config, lexiconData = null, options = {}) {
+    const lexiconContext = this.getReviewLexiconContext(item);
+    const activeLexicon =
+      lexiconData ??
+      (this.reviewLexiconItemId === item?.id ? this.reviewLexiconData : null);
+    const pageContext = this.getCurrentPageContextForItem(item, {
+      captureLivePage: Boolean(options.captureLivePage),
+      includeComments: config.includePageComments,
+      includePageText: config.includePageText,
+      maxPageContextChars: config.maxPageContextChars,
+    });
+    return buildReviewAiContextSnapshot(item, {
+      displayTitle: itemDisplayTitle(item),
+      season: seasonLabelFromItem(item),
+      extraTitles: lexiconContext.extraTitles,
+      mode: this.recordMode,
+      watchedEpisode: this.recordWatchedEpisode,
+      totalEpisodes: this.recordTotalEpisodes,
+      rating: this.recordRating,
+      summary: lexiconContext.fallbackSummary,
+      lexicon: config.includeLexicon ? activeLexicon : null,
+      comments: pageContext.comments,
+      pageText: pageContext.pageText,
+      includePageComments: config.includePageComments,
+      includePageText: config.includePageText,
+      maxPageContextChars: config.maxPageContextChars,
+    });
+  }
+
+  updateAiReviewContextOption(patch) {
+    const current = this.getAiReviewConfig();
+    const updatedSettings = this.settingsStore.update({
+      aiReview: {
+        ...current,
+        ...patch,
+      },
+    });
+    const nextConfig = this.getAiReviewConfig(updatedSettings);
+    if (this.aiReviewIncludePageComments) {
+      this.aiReviewIncludePageComments.checked = nextConfig.includePageComments;
+    }
+    if (this.aiReviewIncludePageText) {
+      this.aiReviewIncludePageText.checked = nextConfig.includePageText;
+    }
+    if (this.aiReviewMaxPageContextChars) {
+      this.aiReviewMaxPageContextChars.value = String(nextConfig.maxPageContextChars);
+    }
+    this.syncSettingsDisabledState();
+    this.syncReviewAiCachePreview();
+  }
+
+  formatReviewAiContextMeta(meta, config, { matchesPage = false, isSuggest = true } = {}) {
+    if (!config.includePageComments && !config.includePageText) {
+      return "未附带页面语料";
+    }
+    if (!meta) {
+      return "";
+    }
+    if (meta.totalChars > 0) {
+      if (meta.commentCount > 0 && meta.pageTextChars > 0) {
+        return `参考 ${meta.commentCount} 条评论 + 页面文本，共 ${meta.totalChars} 字`;
+      }
+      if (meta.commentCount > 0) {
+        return `参考 ${meta.commentCount} 条评论（${meta.totalChars} 字）`;
+      }
+      return `参考页面文本（${meta.totalChars} 字）`;
+    }
+    if (!matchesPage) {
+      return "非当前页记录，未读取页面语料";
+    }
+    if (config.includePageComments) {
+      return isSuggest
+        ? "当前页未抓到可用评论（向下滚加载后点刷新）"
+        : "当前页未抓到可用评论（向下滚加载后重试）";
+    }
+    return "当前页未抓到可用正文";
+  }
+
+  async resolveLexiconForAiReview(item, config) {
+    if (!config.includeLexicon || !item?.id) {
+      return null;
+    }
+    if (this.reviewLexiconItemId === item.id && this.reviewLexiconData) {
+      return this.reviewLexiconData;
+    }
+    if (!this.reviewLexiconResolver) {
+      return null;
+    }
+    try {
+      const context = this.getReviewLexiconContext(item);
+      const result = await this.reviewLexiconResolver(item, {
+        ...context,
+        force: false,
+      });
+      const info = result?.info ?? null;
+      if (info && this.recordItem?.id === item.id && !this.reviewLexiconData) {
+        this.reviewLexiconItemId = item.id;
+        this.reviewLexiconData = info;
+        this.reviewLexiconPartial = Boolean(result?.partial);
+        this.reviewLexiconError = Boolean(result?.failed);
+      }
+      return info;
+    } catch {
+      return null;
+    }
+  }
+
+  resetReviewAi({ close = false } = {}) {
+    this.reviewAiSuggestRequestId += 1;
+    this.reviewAiPolishRequestId += 1;
+    this.reviewAiItemId = this.recordItem?.id ?? null;
+    this.reviewAiModeTouchedItemId = null;
+    this.reviewAiSuggestLoading = false;
+    this.reviewAiSuggestError = "";
+    this.reviewAiSuggestData = null;
+    this.reviewAiSuggestFromCache = false;
+    this.reviewAiSuggestContextMeta = null;
+    this.reviewAiSuggestKey = null;
+    this.reviewAiAutoTriggeredItemId = null;
+    this.reviewAiPolishLoading = false;
+    this.reviewAiPolishError = "";
+    this.reviewAiPolishData = null;
+    this.reviewAiPolishContextMeta = null;
+    this.reviewAiPolishTweak = "";
+    this.reviewAiUndoValue = null;
+    if (this.reviewAiTweakInput) {
+      this.reviewAiTweakInput.value = "";
+    }
+    if (close) {
+      this.reviewAiOpen = false;
+    }
+    this.renderReviewAi();
+  }
+
+  syncReviewAiCachePreview() {
+    const item = this.recordItem;
+    const settings = this.settingsStore.get();
+    const config = this.getAiReviewConfig(settings);
+    if (!item?.id || !config.enabled || !this.reviewAiService) {
+      this.renderReviewAi();
+      return;
+    }
+    const snapshot = this.buildCurrentReviewAiSnapshot(item, config);
+    const cached = this.reviewAiService.peekSuggestions(item, settings, snapshot);
+    if (cached.hit) {
+      this.reviewAiItemId = item.id;
+      this.reviewAiSuggestData = cached.data;
+      this.reviewAiSuggestFromCache = true;
+      this.reviewAiSuggestContextMeta = cached.contextMeta ?? null;
+      this.reviewAiSuggestKey = cached.key;
+      this.reviewAiSuggestError = "";
+    } else if (
+      this.reviewAiSuggestKey &&
+      cached.key &&
+      this.reviewAiSuggestKey !== cached.key &&
+      !this.reviewAiSuggestLoading
+    ) {
+      this.reviewAiSuggestData = null;
+      this.reviewAiSuggestFromCache = false;
+      this.reviewAiSuggestContextMeta = null;
+      this.reviewAiSuggestKey = null;
+    }
+    this.renderReviewAi();
+  }
+
+  syncReviewAiAfterSettingsChange(settings = this.settingsStore.get()) {
+    const config = this.getAiReviewConfig(settings);
+    if (!config.enabled && this.reviewAiOpen) {
+      this.reviewAiOpen = false;
+      if (this.shadow?.activeElement !== this.reviewInput) {
+        this.renderRecordReview();
+      }
+    }
+    this.reviewAiAutoTriggeredItemId = null;
+    this.syncReviewAiCachePreview();
+    if (config.enabled) {
+      if (
+        this.reviewAiOpen &&
+        this.reviewAiMode === REVIEW_AI_MODES.SUGGEST &&
+        config.autoGenerateOnOpen &&
+        !this.reviewAiSuggestData &&
+        !this.reviewAiSuggestLoading &&
+        isAiReviewReady(settings)
+      ) {
+        this.loadReviewAiSuggestions({ force: false });
+      } else {
+        this.scheduleAutoSummarizeReview();
+      }
+    }
+  }
+
+  scheduleAutoSummarizeReview() {
+    const item = this.recordItem;
+    const settings = this.settingsStore.get();
+    const config = this.getAiReviewConfig(settings);
+    if (
+      !item?.id ||
+      !config.enabled ||
+      !config.autoSummarize ||
+      !isAiReviewReady(settings) ||
+      this.recordRemoteLoadInFlight ||
+      this.recordRemoteSource === WATCH_MODES.ARCHIVED ||
+      this.reviewInput.disabled ||
+      this.reviewInput.value.trim() ||
+      this.reviewAiSuggestLoading ||
+      this.reviewAiAutoTriggeredItemId === item.id
+    ) {
+      return;
+    }
+    const snapshot = this.buildCurrentReviewAiSnapshot(item, config);
+    const cached = this.reviewAiService?.peekSuggestions(item, settings, snapshot);
+    if (cached?.hit) {
+      this.reviewAiItemId = item.id;
+      this.reviewAiSuggestData = cached.data;
+      this.reviewAiSuggestFromCache = true;
+      this.reviewAiSuggestContextMeta = cached.contextMeta ?? null;
+      this.reviewAiSuggestKey = cached.key;
+      this.reviewAiSuggestError = "";
+      this.reviewAiAutoTriggeredItemId = item.id;
+      this.renderReviewAi();
+      return;
+    }
+    this.reviewAiAutoTriggeredItemId = item.id;
+    this.loadReviewAiSuggestions({ force: false, silent: true });
+  }
+
+  toggleReviewAi(forceOpen) {
+    const item = this.recordItem;
+    const config = this.getAiReviewConfig();
+    if ((!item || !config.enabled) && forceOpen !== false) {
+      return;
+    }
+    const nextOpen =
+      typeof forceOpen === "boolean" ? forceOpen : !this.reviewAiOpen;
+    this.reviewAiOpen = nextOpen;
+    if (nextOpen) {
+      if (this.reviewLexiconOpen) {
+        this.reviewLexiconOpen = false;
+        this.renderReviewLexicon();
+      }
+      if (item && !this.reviewInput.disabled) {
+        this.reviewDisplay.hidden = true;
+        this.reviewInput.hidden = false;
+      }
+      if (item && this.reviewAiModeTouchedItemId !== item.id) {
+        this.reviewAiMode = this.reviewInput.value.trim()
+          ? REVIEW_AI_MODES.POLISH
+          : REVIEW_AI_MODES.SUGGEST;
+      }
+      this.syncReviewAiCachePreview();
+      const settings = this.settingsStore.get();
+      if (
+        this.reviewAiMode === REVIEW_AI_MODES.SUGGEST &&
+        config.autoGenerateOnOpen &&
+        isAiReviewReady(settings) &&
+        !this.reviewAiSuggestLoading &&
+        (!this.reviewAiSuggestData || this.reviewAiItemId !== item.id)
+      ) {
+        this.loadReviewAiSuggestions({ force: false });
+      }
+      return;
+    }
+    this.renderReviewAi();
+    if (this.shadow?.activeElement !== this.reviewInput) {
+      this.renderRecordReview();
+    }
+  }
+
+  setReviewAiMode(mode) {
+    const nextMode =
+      mode === REVIEW_AI_MODES.POLISH
+        ? REVIEW_AI_MODES.POLISH
+        : REVIEW_AI_MODES.SUGGEST;
+    this.reviewAiMode = nextMode;
+    this.reviewAiModeTouchedItemId = this.recordItem?.id ?? null;
+    this.renderReviewAi();
+    const settings = this.settingsStore.get();
+    const config = this.getAiReviewConfig(settings);
+    if (
+      nextMode === REVIEW_AI_MODES.SUGGEST &&
+      this.reviewAiOpen &&
+      config.autoGenerateOnOpen &&
+      isAiReviewReady(settings) &&
+      !this.reviewAiSuggestLoading &&
+      !this.reviewAiSuggestData &&
+      !this.reviewAiSuggestError
+    ) {
+      this.loadReviewAiSuggestions({ force: false });
+    }
+  }
+
+  async loadReviewAiSuggestions({ force = false, silent = false } = {}) {
+    const item = this.recordItem;
+    const settings = this.settingsStore.get();
+    const config = this.getAiReviewConfig(settings);
+    if (!item?.id || !this.reviewAiService || !config.enabled) {
+      return;
+    }
+    if (!hasAiReviewApiKey(settings)) {
+      this.reviewAiSuggestError = "请先在设置中填写 DeepSeek API Key。";
+      this.renderReviewAi();
+      return;
+    }
+    const requestId = ++this.reviewAiSuggestRequestId;
+    this.reviewAiItemId = item.id;
+    this.reviewAiSuggestLoading = true;
+    this.reviewAiSuggestError = "";
+    this.renderReviewAi();
+    try {
+      const lexicon = await this.resolveLexiconForAiReview(item, config);
+      if (
+        requestId !== this.reviewAiSuggestRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      const snapshot = this.buildCurrentReviewAiSnapshot(item, config, lexicon, {
+        captureLivePage: true,
+      });
+      const result = await this.reviewAiService.resolveSuggestions(
+        item,
+        settings,
+        snapshot,
+        { force },
+      );
+      if (
+        requestId !== this.reviewAiSuggestRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      this.reviewAiSuggestLoading = false;
+      this.reviewAiSuggestData = result?.data ?? null;
+      this.reviewAiSuggestFromCache = Boolean(result?.fromCache);
+      this.reviewAiSuggestContextMeta =
+        result?.contextMeta ?? summarizeReviewAiContext(snapshot);
+      this.reviewAiSuggestKey = result?.key ?? null;
+      this.reviewAiSuggestError = "";
+      this.renderReviewAi();
+    } catch (error) {
+      if (
+        requestId !== this.reviewAiSuggestRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      this.reviewAiSuggestLoading = false;
+      this.reviewAiSuggestError = toErrorMessage(error);
+      this.renderReviewAi();
+      if (!silent) {
+        this.showToast(`AI 参考评价生成失败：${this.reviewAiSuggestError}`, {
+          tone: "error",
+        });
+      }
+    }
+  }
+
+  async runReviewAiPolish() {
+    const item = this.recordItem;
+    const settings = this.settingsStore.get();
+    const config = this.getAiReviewConfig(settings);
+    if (!item?.id || !this.reviewAiService || !config.enabled || this.reviewAiPolishLoading) {
+      return;
+    }
+    if (!hasAiReviewApiKey(settings)) {
+      this.reviewAiPolishError = "请先在设置中填写 DeepSeek API Key。";
+      this.renderReviewAi();
+      return;
+    }
+    const draft = this.reviewInput.value.trim();
+    if (!draft) {
+      this.reviewAiPolishError = "先在上方短评框写几句想法，再来润色。";
+      this.renderReviewAi();
+      this.reviewInput.focus({ preventScroll: true });
+      return;
+    }
+    const requestId = ++this.reviewAiPolishRequestId;
+    this.reviewAiItemId = item.id;
+    this.reviewAiPolishLoading = true;
+    this.reviewAiPolishError = "";
+    this.renderReviewAi();
+    try {
+      const lexicon = await this.resolveLexiconForAiReview(item, config);
+      if (
+        requestId !== this.reviewAiPolishRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      const snapshot = this.buildCurrentReviewAiSnapshot(item, config, lexicon, {
+        captureLivePage: true,
+      });
+      const data = await this.reviewAiService.polish(settings, snapshot, {
+        draft,
+        tweak: this.reviewAiPolishTweak,
+      });
+      if (
+        requestId !== this.reviewAiPolishRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      this.reviewAiPolishLoading = false;
+      this.reviewAiPolishData = data;
+      this.reviewAiPolishContextMeta = summarizeReviewAiContext(snapshot);
+      this.reviewAiPolishError = "";
+      this.renderReviewAi();
+    } catch (error) {
+      if (
+        requestId !== this.reviewAiPolishRequestId ||
+        this.recordItem?.id !== item.id
+      ) {
+        return;
+      }
+      this.reviewAiPolishLoading = false;
+      this.reviewAiPolishError = toErrorMessage(error);
+      this.renderReviewAi();
+      this.showToast(`AI 润色失败：${this.reviewAiPolishError}`, {
+        tone: "error",
+      });
+    }
+  }
+
+  applyAiReviewCandidate(text, mode = "replace") {
+    if (!this.recordItem || this.reviewInput.disabled) {
+      return;
+    }
+    const next = applyAiReviewText(this.reviewInput.value, text, mode);
+    if (next.value === next.previousValue) {
+      return;
+    }
+    this.reviewAiUndoValue = next.previousValue;
+    this.reviewInput.value = next.value;
+    this.reviewSelectionRange = { start: next.cursor, end: next.cursor };
+    this.enterRecordReviewEdit({ range: this.reviewSelectionRange });
+    this.enterRecordFocusMode();
+    this.recordDirty = true;
+    this.clearDuplicateWarning();
+    this.clearDeleteArchivedConfirm();
+    this.setRecordStatus("正在缓存本机草稿", "progress");
+    this.scheduleRecognitionDraftSave();
+    this.renderReviewAi();
+  }
+
+  undoAiReviewApply() {
+    if (
+      this.reviewAiUndoValue === null ||
+      !this.recordItem ||
+      this.reviewInput.disabled
+    ) {
+      return;
+    }
+    const previous = this.reviewAiUndoValue;
+    this.reviewAiUndoValue = null;
+    this.reviewInput.value = previous;
+    this.reviewSelectionRange = { start: previous.length, end: previous.length };
+    this.enterRecordReviewEdit({ range: this.reviewSelectionRange });
+    this.recordDirty = true;
+    this.setRecordStatus("正在缓存本机草稿", "progress");
+    this.scheduleRecognitionDraftSave();
+    this.renderReviewAi();
+    this.showToast("已恢复填入前的短评内容");
+  }
+
+  async copyAiReviewText(text, copyButton, successMessage = "已复制到剪贴板") {
+    const copied = await this.copyTextToClipboard(text);
+    if (!copied) {
+      this.showToast("复制失败，请稍后重试", { tone: "error" });
+      return;
+    }
+    this.showToast(successMessage);
+    const previous = this.reviewAiCopyTimers.get(copyButton);
+    if (previous) {
+      clearTimeout(previous);
+    }
+    const labelNode = copyButton.querySelector("span");
+    const original = labelNode?.textContent ?? "";
+    if (labelNode) {
+      labelNode.textContent = "已复制";
+    }
+    copyButton.classList.add("is-copied");
+    const timer = setTimeout(() => {
+      if (labelNode) {
+        labelNode.textContent = original || "复制";
+      }
+      copyButton.classList.remove("is-copied");
+      this.reviewAiCopyTimers.delete(copyButton);
+    }, 1000);
+    this.reviewAiCopyTimers.set(copyButton, timer);
+  }
+
+  syncReviewAiTweakChips() {
+    const active = this.reviewAiPolishTweak.trim();
+    for (const chip of this.reviewAiTweakChipButtons ?? []) {
+      chip.classList.toggle("is-active", chip.dataset.tweak === active);
+    }
+  }
+
+  renderReviewAiToggleState() {
+    if (!this.reviewAiToggle) {
+      return;
+    }
+    const config = this.getAiReviewConfig();
+    const visible = config.enabled;
+    this.reviewAiToggle.hidden = !visible;
+    const isOpen = visible && this.reviewAiOpen && Boolean(this.recordItem);
+    this.reviewAiToggle.classList.toggle("is-open", isOpen);
+    this.reviewAiToggle.classList.toggle(
+      "is-loading",
+      this.reviewAiSuggestLoading || this.reviewAiPolishLoading,
+    );
+    this.reviewAiToggle.setAttribute("aria-expanded", String(isOpen));
+    if (this.reviewAiToggleDot) {
+      const hasReady =
+        !isOpen &&
+        visible &&
+        (this.reviewAiSuggestLoading ||
+          (this.reviewAiItemId === this.recordItem?.id &&
+            Boolean(this.reviewAiSuggestData?.suggestions?.length)));
+      this.reviewAiToggleDot.hidden = !hasReady;
+      this.reviewAiToggleDot.classList.toggle(
+        "is-loading",
+        this.reviewAiSuggestLoading,
+      );
+    }
+  }
+
+  buildReviewAiCard({ tag, note = "", text, allowAppend = false, primaryLabel = "填入" }) {
+    const copyBtn = element(
+      "button",
+      {
+        className: "scout-ai-review-btn scout-ai-review-btn-ghost",
+        attrs: { type: "button" },
+        on: { click: () => this.copyAiReviewText(text, copyBtn, "已复制短评") },
+      },
+      [icon(Copy), element("span", { text: "复制" })],
+    );
+    const actions = [
+      element("button", {
+        className: "scout-ai-review-btn scout-ai-review-btn-primary",
+        text: primaryLabel,
+        attrs: { type: "button", ...(this.reviewInput.disabled ? { disabled: "" } : {}) },
+        on: { click: () => this.applyAiReviewCandidate(text, "replace") },
+      }),
+    ];
+    if (allowAppend) {
+      actions.push(
+        element("button", {
+          className: "scout-ai-review-btn",
+          text: "追加",
+          attrs: { type: "button", ...(this.reviewInput.disabled ? { disabled: "" } : {}) },
+          on: { click: () => this.applyAiReviewCandidate(text, "append") },
+        }),
+      );
+    }
+    actions.push(copyBtn);
+    const headChildren = [
+      element("span", { className: "scout-ai-review-tag", text: tag }),
+    ];
+    if (note) {
+      headChildren.push(
+        element("span", { className: "scout-ai-review-note", text: note }),
+      );
+    }
+    return element("div", { className: "scout-ai-review-card" }, [
+      element("div", { className: "scout-ai-review-card-head" }, headChildren),
+      element("p", { className: "scout-ai-review-text", text }),
+      element("div", { className: "scout-ai-review-card-actions" }, actions),
+    ]);
+  }
+
+  renderReviewAi() {
+    this.renderReviewAiToggleState();
+    if (!this.reviewAiPanel) {
+      return;
+    }
+    const settings = this.settingsStore.get();
+    const config = this.getAiReviewConfig(settings);
+    const isOpen = config.enabled && this.reviewAiOpen && Boolean(this.recordItem);
+    this.reviewAiPanel.hidden = !isOpen;
+    if (!isOpen) {
+      return;
+    }
+
+    const isSuggest = this.reviewAiMode === REVIEW_AI_MODES.SUGGEST;
+    for (const [modeId, tabButton] of this.reviewAiTabButtons.entries()) {
+      const selected = modeId === this.reviewAiMode;
+      tabButton.classList.toggle("is-active", selected);
+      tabButton.setAttribute("aria-selected", String(selected));
+    }
+
+    const hasKey = hasAiReviewApiKey(settings);
+    const hasDraft = Boolean(this.reviewInput.value.trim());
+    this.reviewAiRefreshButton.hidden = !isSuggest;
+    this.reviewAiRefreshButton.disabled = this.reviewAiSuggestLoading || !hasKey;
+    this.reviewAiRefreshButton.classList.toggle("is-loading", this.reviewAiSuggestLoading);
+    const matchesPage = this.isCurrentPageMatchingRecordItem(this.recordItem);
+    this.reviewAiContextBar.hidden = !hasKey;
+    if (hasKey) {
+      this.reviewAiQuickCommentsToggle.checked = config.includePageComments;
+      this.reviewAiQuickPageTextToggle.checked = config.includePageText;
+      this.reviewAiQuickLimitButton.textContent = `上限 ${config.maxPageContextChars} 字`;
+      this.reviewAiContextHint.hidden = matchesPage;
+    }
+    this.reviewAiUndoBar.hidden = this.reviewAiUndoValue === null;
+    this.reviewAiPolishControls.hidden = isSuggest || !hasKey;
+    if (!isSuggest) {
+      this.reviewAiPolishRunButton.disabled =
+        this.reviewAiPolishLoading || !hasDraft || !hasKey || this.reviewInput.disabled;
+      this.reviewAiPolishRunButton.classList.toggle("is-loading", this.reviewAiPolishLoading);
+      const runLabel = this.reviewAiPolishRunButton.querySelector("span");
+      if (runLabel) {
+        runLabel.textContent = this.reviewAiPolishLoading ? "润色中…" : "润色";
+      }
+      this.syncReviewAiTweakChips();
+    }
+
+    this.reviewAiBody.replaceChildren();
+
+    if (!hasKey) {
+      this.reviewAiBody.append(
+        element("div", { className: "scout-ai-review-empty" }, [
+          element("p", {
+            text: "尚未填写 DeepSeek API Key。配置仅保存在本机浏览器/扩展存储中，不会上传到 GitHub。",
+          }),
+          element(
+            "button",
+            {
+              className: "scout-ai-review-btn scout-ai-review-btn-primary",
+              attrs: { type: "button" },
+              on: { click: () => this.openSettings({ focus: "apiKey" }) },
+            },
+            [icon(KeyRound), element("span", { text: "去填写 API Key" })],
+          ),
+        ]),
+      );
+      return;
+    }
+
+    if (isSuggest) {
+      if (this.reviewAiSuggestLoading) {
+        this.reviewAiBody.append(
+          element("div", {
+            className: "scout-ai-review-status",
+            text: "正在结合作品信息生成简短参考评价…",
+          }),
+        );
+        return;
+      }
+      if (this.reviewAiSuggestError) {
+        this.reviewAiBody.append(
+          element("div", { className: "scout-ai-review-empty is-error" }, [
+            element("p", { text: this.reviewAiSuggestError }),
+            element("button", {
+              className: "scout-ai-review-btn",
+              text: "重试",
+              attrs: { type: "button" },
+              on: { click: () => this.loadReviewAiSuggestions({ force: true }) },
+            }),
+          ]),
+        );
+        return;
+      }
+      const data =
+        this.reviewAiItemId === this.recordItem?.id ? this.reviewAiSuggestData : null;
+      if (!data?.suggestions?.length) {
+        this.reviewAiBody.append(
+          element("div", { className: "scout-ai-review-empty" }, [
+            element("p", {
+              text: "根据作品进度、评分与词盘信息，快速生成几条简短参考评价。",
+            }),
+            element(
+              "button",
+              {
+                className: "scout-ai-review-btn scout-ai-review-btn-primary",
+                attrs: { type: "button" },
+                on: { click: () => this.loadReviewAiSuggestions({ force: false }) },
+              },
+              [icon(Sparkles), element("span", { text: "生成参考评价" })],
+            ),
+          ]),
+        );
+        return;
+      }
+      if (config.showSummary && data.summary) {
+        const copySummaryBtn = element(
+          "button",
+          {
+            className: "scout-ai-review-btn scout-ai-review-btn-ghost",
+            attrs: { type: "button" },
+            on: {
+              click: () =>
+                this.copyAiReviewText(data.summary, copySummaryBtn, "已复制一句话看点"),
+            },
+          },
+          [icon(Copy), element("span", { text: "复制" })],
+        );
+        this.reviewAiBody.append(
+          element("div", { className: "scout-ai-review-summary" }, [
+            element("div", { className: "scout-ai-review-summary-copy" }, [
+              element("span", { className: "scout-ai-review-summary-label", text: "看点" }),
+              element("span", { text: data.summary }),
+            ]),
+            copySummaryBtn,
+          ]),
+        );
+      }
+      const list = element(
+        "div",
+        { className: "scout-ai-review-list" },
+        data.suggestions.map((entry) =>
+          this.buildReviewAiCard({
+            tag: entry.angle,
+            text: entry.text,
+            allowAppend: hasDraft,
+            primaryLabel: hasDraft ? "替换" : "填入",
+          }),
+        ),
+      );
+      this.reviewAiBody.append(list);
+      const lengthLabel =
+        REVIEW_AI_LENGTH_OPTIONS.find((item) => item.id === config.length)?.label ?? "";
+      const contextSummary = this.formatReviewAiContextMeta(
+        this.reviewAiSuggestContextMeta,
+        config,
+        { matchesPage, isSuggest: true },
+      );
+      this.reviewAiBody.append(
+        element("div", {
+          className: "scout-ai-review-meta",
+          text: [
+            this.reviewAiSuggestFromCache ? "来自本机 7 天缓存" : "刚刚生成",
+            lengthLabel,
+            contextSummary,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        }),
+      );
+      return;
+    }
+
+    if (this.reviewAiPolishLoading) {
+      this.reviewAiBody.append(
+        element("div", {
+          className: "scout-ai-review-status",
+          text: "正在忠实原意润色短评…",
+        }),
+      );
+      return;
+    }
+    if (this.reviewAiPolishError) {
+      this.reviewAiBody.append(
+        element("div", { className: "scout-ai-review-empty is-error" }, [
+          element("p", { text: this.reviewAiPolishError }),
+          element("button", {
+            className: "scout-ai-review-btn",
+            text: "重试",
+            attrs: { type: "button" },
+            on: { click: () => this.runReviewAiPolish() },
+          }),
+        ]),
+      );
+      return;
+    }
+    const polishData =
+      this.reviewAiItemId === this.recordItem?.id ? this.reviewAiPolishData : null;
+    if (!polishData?.revisions?.length) {
+      this.reviewAiBody.append(
+        element("div", {
+          className: "scout-ai-review-status",
+          text: hasDraft
+            ? "点击「润色」优化当前短评，可选填微调方向。"
+            : "先在上方短评框写几句想法，或切到「参考评价」挑一条起步。",
+        }),
+      );
+      return;
+    }
+    this.reviewAiBody.append(
+      element(
+        "div",
+        { className: "scout-ai-review-list" },
+        polishData.revisions.map((revision) =>
+          this.buildReviewAiCard({
+            tag: revision.label,
+            note: revision.note,
+            text: revision.text,
+            allowAppend: false,
+            primaryLabel: "替换",
+          }),
+        ),
+      ),
+    );
+    const polishContextSummary = this.formatReviewAiContextMeta(
+      this.reviewAiPolishContextMeta,
+      config,
+      { matchesPage, isSuggest: false },
+    );
+    if (polishContextSummary) {
+      this.reviewAiBody.append(
+        element("div", {
+          className: "scout-ai-review-meta",
+          text: polishContextSummary,
+        }),
+      );
+    }
   }
 
   openCoverViewer() {
@@ -3906,18 +7499,69 @@ export class ScoutPanel {
       this.clearDuplicateWarning();
       this.clearDeleteArchivedConfirm();
       this.recordItem = item ?? null;
-      this.recordRemoteRecord = null;
-      this.setRecordRemoteLink(null);
+      const watchingSeed =
+        this.pendingWatchingSeed &&
+        item?.id &&
+        (this.pendingWatchingSeed.itemId === item.id ||
+          watchingRecordMatchesItem(this.pendingWatchingSeed, item.id, item))
+          ? this.pendingWatchingSeed
+          : null;
+      this.pendingWatchingSeed = null;
+      this.recordRemoteRecord = watchingSeed
+        ? {
+            id: String(watchingSeed.id),
+            record: watchingSeed,
+            path: WATCHING_JSONL_PATH,
+            htmlUrl: "",
+            source: WATCH_MODES.WATCHING,
+          }
+        : null;
+      this.setRecordRemoteLink(this.recordRemoteRecord);
       const cachedDraft = item?.id
         ? this.recognitionCache?.get(this.activeRecognitionDraftPageUrl())
         : null;
       const matchingDraft =
-        cachedDraft?.item?.id === item?.id ? cachedDraft : null;
-      const record =
-        matchingDraft ??
-        (item?.id ? this.personalRecordStore?.get(item.id) : null);
+        watchingSeed?.draft ??
+        (cachedDraft?.item?.id === item?.id ? cachedDraft : null);
+      const storedRecord = item?.id
+        ? this.personalRecordStore?.get(item.id)
+        : null;
+      const hasUnsyncedStored = Boolean(
+        storedRecord &&
+          storedRecord.syncedFromRemote !== true &&
+          hasRecordContent(storedRecord),
+      );
+      const record = matchingDraft
+        ? matchingDraft
+        : watchingSeed
+          ? hasUnsyncedStored
+            ? {
+                ...storedRecord,
+                mode: normalizeWatchMode(storedRecord.mode, WATCH_MODES.WATCHING),
+                watchedEpisode:
+                  sanitizeWatchedEpisode(storedRecord.watchedEpisode, null) ??
+                  sanitizeWatchedEpisode(watchingSeed.watchedEpisode, null),
+                remoteSource: WATCH_MODES.WATCHING,
+              }
+            : {
+                rating: hasNumericRating(watchingSeed)
+                  ? Number(watchingSeed.rating)
+                  : null,
+                review: String(watchingSeed.review ?? ""),
+                mode: WATCH_MODES.WATCHING,
+                modeSource: "remote",
+                watchedEpisode: sanitizeWatchedEpisode(
+                  watchingSeed.watchedEpisode,
+                  null,
+                ),
+                remoteSource: WATCH_MODES.WATCHING,
+                syncedFromRemote: true,
+              }
+          : storedRecord;
       const inferred = this.inferRecordWatchMode(item);
-      this.recordRemoteSource = normalizeWatchMode(record?.remoteSource, null);
+      this.recordRemoteSource = watchingSeed
+        ? WATCH_MODES.WATCHING
+        : normalizeWatchMode(record?.remoteSource, null);
       if (this.recordRemoteSource === WATCH_MODES.ARCHIVED) {
         this.recordMode = WATCH_MODES.ARCHIVED;
         this.recordModeSource = "remote";
@@ -3933,7 +7577,7 @@ export class ScoutPanel {
         this.recordModeSource = "auto";
       }
       this.recordWatchedEpisode = sanitizeWatchedEpisode(
-        record?.watchedEpisode,
+        record?.watchedEpisode ?? watchingSeed?.watchedEpisode,
         null,
       );
       this.episodePickerOpen = false;
@@ -3942,21 +7586,36 @@ export class ScoutPanel {
       this.recordRating = record?.rating ?? null;
       this.recordDirty = false;
       this.reviewInput.value = record?.review ?? "";
+      this.resetReviewLexicon({ close: !item });
+      this.resetReviewAi({ close: !item });
       this.renderRecordReview();
+      if (this.reviewLexiconOpen && item) {
+        this.loadReviewLexicon();
+      }
       this.setRecordStatus(
         matchingDraft
-          ? this.recognitionDraftCrossPage
-            ? "已载入最近未提交草稿"
-            : "已恢复本机未同步草稿"
-          : hasRecordContent(record) ||
-              this.recordRemoteSource === WATCH_MODES.WATCHING
-            ? this.recordRemoteSource === WATCH_MODES.WATCHING
-              ? "已载入缓存的在追记录"
-              : "已载入本地草稿"
-            : "尚未填写",
-        matchingDraft ? "warning" : "",
+          ? watchingSeed
+            ? "已载入在追草稿"
+            : this.recognitionDraftCrossPage
+              ? "已载入最近未提交草稿"
+              : "已恢复本机未同步草稿"
+          : watchingSeed
+            ? hasUnsyncedStored
+              ? "已载入在追草稿"
+              : "正在追 · 已载入追番记录"
+            : hasRecordContent(record) ||
+                this.recordRemoteSource === WATCH_MODES.WATCHING
+              ? this.recordRemoteSource === WATCH_MODES.WATCHING
+                ? "已载入缓存的在追记录"
+                : "已载入本地草稿"
+              : "尚未填写",
+        matchingDraft || (watchingSeed && hasUnsyncedStored) ? "warning" : "",
       );
-      if (item?.id && !matchingDraft) {
+      const skipDraftCache =
+        this.recordRemoteSource === WATCH_MODES.ARCHIVED ||
+        this.selectedResult?.matchedBy?.includes("watching-shelf") ||
+        (Boolean(record?.syncedFromRemote) && !this.recordDirty);
+      if (item?.id && !matchingDraft && !skipDraftCache) {
         this.recognitionCache?.save(
           this.activeRecognitionDraftPageUrl(),
           {
@@ -3992,12 +7651,25 @@ export class ScoutPanel {
     this.syncRecordRating();
     this.syncRecordWatchState();
     this.syncRecordGithubState();
-    if (
-      itemChanged &&
-      enabled &&
-      this.githubRecordConfig(this.settingsStore.get())
-    ) {
-      this.loadRemoteRecordForCurrentItem();
+    if (itemChanged && enabled) {
+      if (this.githubRecordConfig(this.settingsStore.get())) {
+        this.loadRemoteRecordForCurrentItem();
+      } else {
+        this.syncReviewAiCachePreview();
+        const settings = this.settingsStore.get();
+        const aiConfig = this.getAiReviewConfig(settings);
+        if (
+          this.reviewAiOpen &&
+          this.reviewAiMode === REVIEW_AI_MODES.SUGGEST &&
+          aiConfig.autoGenerateOnOpen &&
+          !this.reviewAiSuggestData &&
+          isAiReviewReady(settings)
+        ) {
+          this.loadReviewAiSuggestions({ force: false });
+        } else {
+          this.scheduleAutoSummarizeReview();
+        }
+      }
     }
   }
 
@@ -4074,7 +7746,19 @@ export class ScoutPanel {
       this.saveRecordButtonTextNode.textContent = "同步到 GitHub";
     }
     this.reviewInput.disabled = !enabled || this.recordSaving;
+    if (this.reviewLexiconToggle) {
+      this.reviewLexiconToggle.disabled = !enabled || this.recordSaving || !this.recordItem;
+    }
+    if (this.reviewAiToggle) {
+      this.reviewAiToggle.disabled = !enabled || this.recordSaving || !this.recordItem;
+      this.renderReviewAiToggleState();
+    }
     this.saveRecordButton.disabled = !enabled || this.recordSaving;
+    if (this.markCompletedButton) {
+      const showDirectComplete = Boolean(enabled && knownWatching && isWatching);
+      this.markCompletedButton.hidden = !showDirectComplete;
+      this.markCompletedButton.disabled = !showDirectComplete || this.recordSaving;
+    }
     if (this.clearRecordButton) {
       this.clearRecordButton.disabled = !enabled || this.recordSaving;
     }
@@ -4094,16 +7778,7 @@ export class ScoutPanel {
         !enabled ||
         this.recordSaving ||
         (this.recordWatchedEpisode !== null && this.recordWatchedEpisode <= 0);
-      this.episodeIncButton.disabled =
-        !enabled ||
-        this.recordSaving ||
-        (this.recordWatchedEpisode !== null &&
-          this.recordWatchedEpisode >= MAX_WATCHED_EPISODE);
       this.renderEpisodePicker();
-    }
-    if (this.quickArchiveButton) {
-      this.quickArchiveButton.disabled =
-        !enabled || this.recordSaving || !knownWatching;
     }
     for (const ratingButton of this.ratingButtons) {
       ratingButton.disabled = !enabled || this.recordSaving;
@@ -4140,7 +7815,10 @@ export class ScoutPanel {
         this.recordSaving || !canDeleteArchived;
     }
     this.syncRecordRemoteBar();
-    if (writable && isWatching) {
+    if (writable && knownWatching && isWatching) {
+      this.recordNote.textContent =
+        "在追记录会写入 data/watching.jsonl；看完后可直接点「标记为已看完」，一次提交移出正在追并加入已看完。";
+    } else if (writable && isWatching) {
       this.recordNote.textContent =
         "在追记录（含评分与追到集数）会写入 data/watching.jsonl，不影响已评分档案。";
     } else if (writable && knownWatching) {
@@ -4181,13 +7859,44 @@ export class ScoutPanel {
         ? sanitizeWatchedEpisode(record?.watchedEpisode, null)
         : null;
     this.reviewInput.value = String(record?.review ?? "");
+    this.reviewAiUndoValue = null;
     this.renderRecordReview();
+    this.syncReviewAiCachePreview();
     this.recordDirty = false;
     clearTimeout(this.draftSaveTimer);
     this.draftSaveTimer = null;
-    this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
-    this.recognitionDraftPageUrl = null;
-    this.recognitionDraftCrossPage = false;
+    const keepWatchingDraft =
+      normalizedSource === WATCH_MODES.WATCHING &&
+      !this.selectedResult?.matchedBy?.includes("watching-shelf") &&
+      Boolean(this.recordItem?.id);
+    if (keepWatchingDraft) {
+      this.recognitionCache?.save(this.activeRecognitionDraftPageUrl(), {
+        item: this.recordItem,
+        selectedResult:
+          this.selectedResult?.item?.id === this.recordItem.id
+            ? this.selectedResult
+            : null,
+        recognitionResult: this.currentResult,
+        rating: this.recordRating,
+        review: this.reviewInput.value,
+        mode: WATCH_MODES.WATCHING,
+        modeSource: "remote",
+        watchedEpisode: this.recordWatchedEpisode,
+        remoteSource: WATCH_MODES.WATCHING,
+        syncedFromRemote: true,
+        updatedAt: record?.updatedAt,
+      });
+    } else {
+      this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+      if (this.recordItem?.id) {
+        this.recognitionCache?.clearItem(this.recordItem.id);
+      }
+      if (record?.id && record.id !== this.recordItem?.id) {
+        this.recognitionCache?.clearItem(record.id);
+      }
+      this.recognitionDraftPageUrl = null;
+      this.recognitionDraftCrossPage = false;
+    }
     this.syncRecordRating();
     this.syncRecordWatchState();
     this.personalRecordStore?.save(
@@ -4221,6 +7930,7 @@ export class ScoutPanel {
     }
 
     const requestId = ++this.recordLoadRequestId;
+    this.recordRemoteLoadInFlight = true;
     const selectedResult =
       this.selectedResult?.item?.id === item.id ? this.selectedResult : null;
     this.setRecordStatus("本地草稿已载入 · 正在读取 GitHub", "progress");
@@ -4305,11 +8015,30 @@ export class ScoutPanel {
         );
         return;
       }
+      const remoteMatchesLocal = matchesRemoteRecordContent(
+        local,
+        remote.record,
+        remoteSource,
+      );
       if (
         !hasRecordContent(local) ||
+        remoteMatchesLocal ||
         recordTimestamp(remote.record) >= recordTimestamp(local)
       ) {
+        const wasAutoRestored = this.autoRestoredDraft;
         this.applyRemoteRecord(remote.record, remoteSource);
+        if (wasAutoRestored && remoteSource === WATCH_MODES.ARCHIVED) {
+          this.resetToIdleView();
+          if (!this.restoreCachedRecognition({ requirePendingContent: true })) {
+            if (this.watchingOverviewRecords.length > 0) {
+              this.showWatchingOverview(this.watchingOverviewRecords);
+            } else {
+              this.restoreCachedRecognition();
+            }
+          }
+          this.showToast("该番剧已在档案库中，已清理旧草稿");
+          return;
+        }
         const updatedAt = formatRecordTime(remote.record?.updatedAt);
         this.setRecordStatus(
           remoteSource === WATCH_MODES.WATCHING
@@ -4350,8 +8079,28 @@ export class ScoutPanel {
         },
       );
     } finally {
+      if (requestId === this.recordLoadRequestId) {
+        this.recordRemoteLoadInFlight = false;
+      }
       this.syncRecordWatchState();
       this.syncRecordGithubState();
+      if (requestId === this.recordLoadRequestId && this.recordItem?.id === item.id) {
+        this.syncReviewAiCachePreview();
+        const latestSettings = this.settingsStore.get();
+        const aiConfig = this.getAiReviewConfig(latestSettings);
+        if (
+          this.reviewAiOpen &&
+          this.reviewAiMode === REVIEW_AI_MODES.SUGGEST &&
+          aiConfig.autoGenerateOnOpen &&
+          !this.reviewAiSuggestData &&
+          !this.reviewAiSuggestLoading &&
+          isAiReviewReady(latestSettings)
+        ) {
+          this.loadReviewAiSuggestions({ force: false });
+        } else {
+          this.scheduleAutoSummarizeReview();
+        }
+      }
     }
   }
 
@@ -4578,27 +8327,35 @@ export class ScoutPanel {
       clearTimeout(this.draftSaveTimer);
       this.draftSaveTimer = null;
       this.recognitionCache?.clear(this.activeRecognitionDraftPageUrl());
+      if (saveRequest.item?.id) {
+        this.recognitionCache?.clearItem(saveRequest.item.id);
+      }
       this.recognitionDraftPageUrl = null;
       this.recognitionDraftCrossPage = false;
+      this.autoRestoredDraft = false;
       if (saveRequest.item?.id) {
-        if (isWatchingSave) {
-          this.personalRecordStore?.save(
-            saveRequest.item.id,
-            {
-              rating: remote.record?.rating ?? saveRequest.rating,
-              review: remote.record?.review ?? saveRequest.review,
-              mode: WATCH_MODES.WATCHING,
-              modeSource: "remote",
-              watchedEpisode: this.recordWatchedEpisode,
-              remoteSource: WATCH_MODES.WATCHING,
-              syncedFromRemote: true,
-              updatedAt: remote.record?.updatedAt,
-            },
-            { preserveUpdatedAt: true },
-          );
-        } else {
-          this.personalRecordStore?.remove(saveRequest.item.id);
-        }
+        this.personalRecordStore?.save(
+          saveRequest.item.id,
+          {
+            rating: remote.record?.rating ?? saveRequest.rating,
+            review: remote.record?.review ?? saveRequest.review,
+            mode: isWatchingSave ? WATCH_MODES.WATCHING : WATCH_MODES.ARCHIVED,
+            modeSource: "remote",
+            watchedEpisode: isWatchingSave ? this.recordWatchedEpisode : null,
+            remoteSource: isWatchingSave ? WATCH_MODES.WATCHING : WATCH_MODES.ARCHIVED,
+            syncedFromRemote: true,
+            updatedAt: remote.record?.updatedAt,
+          },
+          { preserveUpdatedAt: true },
+        );
+      }
+      if (isWatchingSave) {
+        this.upsertWatchingShelfRecord(remote.record);
+      } else {
+        this.removeWatchingShelfRecord(
+          remote.record?.id || saveRequest.item?.id,
+          saveRequest.item,
+        );
       }
       const syncedAt =
         remote.record?.updatedAt || this.settingsStore.get().github.lastSyncedAt;
@@ -5671,22 +9428,19 @@ export class ScoutPanel {
     this.searchInput.focus();
   }
 
-  restoreCachedRecognition() {
-    const currentPageDraft = this.recognitionCache?.get(location.href);
-    const latestOtherDraft = currentPageDraft
-      ? null
-      : this.recognitionCache?.getLatest({ excludePageUrl: location.href }) ??
-        null;
-    const draft = currentPageDraft ?? latestOtherDraft?.draft ?? null;
+  restoreCachedRecognition(options = {}) {
+    const candidate =
+      options?.candidate ??
+      this.findEligibleCachedDraft({
+        requirePendingContent: Boolean(options?.requirePendingContent),
+      });
+    const draft = candidate?.draft ?? null;
     const item = draft?.selectedResult?.item ?? draft?.item;
     if (!draft || !item?.id) {
       return false;
     }
-    this.recognitionDraftPageUrl = currentPageDraft
-      ? null
-      : latestOtherDraft?.pageUrl ?? null;
-    this.recognitionDraftCrossPage =
-      !currentPageDraft && Boolean(latestOtherDraft);
+    this.recognitionDraftPageUrl = candidate.pageUrl;
+    this.recognitionDraftCrossPage = candidate.crossPage;
     const cachedResult = draft.recognitionResult ?? {};
     const selectedResult = draft.selectedResult ?? {
       item,
@@ -5714,6 +9468,7 @@ export class ScoutPanel {
       {
         cachedDraft: draft,
         preserveDraftPageUrl: true,
+        autoRestored: true,
       },
     );
     this.candidateCollapsed = true;
@@ -5833,8 +9588,12 @@ export class ScoutPanel {
   open(options = {}) {
     this.updatePagePresentation();
     this.closeSettings();
-    if (!this.currentResult && options.recognize !== true) {
-      this.restoreCachedRecognition();
+    if (
+      options.recognize !== true &&
+      (!this.currentResult ||
+        (this.autoRestoredDraft && !this.recordDirty && !this.busy))
+    ) {
+      this.prepareInitialPanelView();
     }
     this.panel.hidden = false;
     this.launcher.hidden = true;
@@ -5856,19 +9615,54 @@ export class ScoutPanel {
   }
 
   close() {
+    if (this.recordDirty && this.recordItem?.id) {
+      clearTimeout(this.draftSaveTimer);
+      this.draftSaveTimer = null;
+      this.persistRecognitionDraft({ silent: true });
+    }
     this.panel.hidden = true;
     this.launcher.hidden = false;
     this.launcher.setAttribute("aria-expanded", "false");
   }
 
-  openSettings() {
+  focusSettingsTarget(target) {
+    if (target === "apiKey" && this.apiKey) {
+      this.apiKey.scrollIntoView?.({ block: "center", behavior: "instant" });
+      if (!this.apiKey.disabled) {
+        this.apiKey.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (target === "aiReview" && this.aiReviewSection) {
+      this.aiReviewSection.scrollIntoView?.({ block: "start", behavior: "instant" });
+      this.aiReviewEnabled?.focus({ preventScroll: true });
+      return;
+    }
+    if (target === "aiReviewPageContext" && this.aiReviewMaxPageContextChars) {
+      this.aiReviewMaxPageContextChars.scrollIntoView?.({
+        block: "center",
+        behavior: "instant",
+      });
+      if (!this.aiReviewMaxPageContextChars.disabled) {
+        this.aiReviewMaxPageContextChars.focus({ preventScroll: true });
+        this.aiReviewMaxPageContextChars.select?.();
+      } else {
+        this.aiReviewIncludePageComments?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    this.indexEnabled?.focus({ preventScroll: true });
+  }
+
+  openSettings(options = {}) {
+    const focusTarget = options?.focus ?? null;
     this.updatePagePresentation();
     this.close();
     this.settingsBackdrop.hidden = false;
     this.settingsWindow.hidden = false;
     this.launcher.setAttribute("aria-expanded", "true");
     if (this.settingsView) {
-      this.indexEnabled.focus({ preventScroll: true });
+      this.focusSettingsTarget(focusTarget);
       return;
     }
 
@@ -5877,7 +9671,7 @@ export class ScoutPanel {
       this.settingsView = this.buildSettingsView();
       this.settingsBody.append(this.settingsView);
       this.settingsWindowStatus.textContent = this.indexState.message;
-      this.indexEnabled.focus({ preventScroll: true });
+      this.focusSettingsTarget(focusTarget);
     });
   }
 
